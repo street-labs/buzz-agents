@@ -28,6 +28,9 @@ Distilled from a production multi-agent workspace. All operator-specific config
 - [`nak`](https://github.com/fiatjaf/nak) (Nostr key tool).
 - `flock` (`brew install flock`), `tmux`, `python3`, `git`.
 - One AI harness CLI: `claude`, `pi`, or `goose`.
+- Git identity set to your GitHub noreply email (`git config user.email
+  <id>+<login>@users.noreply.github.com`). Commits with any other email are
+  rejected by `hooks/email-allowlist` locally and by CI on every PR.
 - [`just`](https://just.systems) (`brew install just`).
 - macOS keychain if you use the optional PPQ (ppq.ai) billing integration.
 
