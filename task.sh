@@ -30,7 +30,7 @@ init() {
 sql() { flock "$LOCK" sqlite3 "$TASK_DB" "$1"; }
 
 # q <string>: single-quoted SQL literal
-q() { printf "'%s'" "${1//\'/\'\'}"; }
+q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }  # sqlite string literal: double embedded quotes
 
 now() { date +%s; }
 
@@ -93,17 +93,18 @@ cmd_renew() {
 # <id> <to> [result]: shared transition. Claimed tasks require the holder.
 cmd_set() {
   local id="$1" to="$2" result="${3:-}"
+  local update="UPDATE tasks SET status=$(q "$to"), lease_until=NULL, result=COALESCE(NULLIF($(q "$result"),''), result) WHERE id=$(q "$id");"  # built with q: safe for spaces/quotes
   flock "$LOCK" bash -c '
-    db="$1"; id="$2"; to="$3"; result="$4"; actor="$5"
+    db="$1"; update="$2"; actor="$3"; id="$4"; to="$5"
     status=$(sqlite3 "$db" "SELECT status FROM tasks WHERE id='"'"'"$id"'"'"'")
     [ -n "$status" ] || { echo "error: no such task $id" >&2; exit 1; }
     if [ "$status" = claimed ]; then
       holder=$(sqlite3 "$db" "SELECT COALESCE(assignee,\"\") FROM tasks WHERE id='"'"'"$id"'"'"'")
       [ "$holder" = "$actor" ] || { echo "error: claimed by ${holder:-<none>}, not $actor" >&2; exit 1; }
     fi
-    sqlite3 "$db" "UPDATE tasks SET status='"'"'"$to"'"'"', lease_until=NULL, result=COALESCE(NULLIF('"'"'"$result"'"'"',\"\") , result) WHERE id='"'"'"$id"'"'"'"
+    sqlite3 "$db" "$update"
     echo "$id -> $to"
-  ' _ "$TASK_DB" "$id" "$to" "$result" "$ACTOR"
+  ' _ "$TASK_DB" "$update" "$ACTOR" "$id" "$to"
 }
 
 cmd_list() {
