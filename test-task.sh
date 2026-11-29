@@ -33,10 +33,12 @@ winners=0
 [ "$winners" -eq 1 ] || { echo "FAIL: claim race winners=$winners (a=$a b=$b)"; fails=$((fails+1)); }
 echo "ok: claim race has exactly one winner"
 
-# renew: holder ok (bob won the race), other actor rejected
-out="$(TASK_ACTOR=alice bash task.sh renew "$t2" 2>&1)" && true
-check "renew rejected for non-holder" "claimed by bob, not alice" "$out"
-out="$(TASK_ACTOR=bob bash task.sh renew "$t2" 2>&1)"
+# renew: holder ok (winner of the race above), other actor rejected
+holder="$(sqlite3 "$TASK_DB" "SELECT assignee FROM tasks WHERE id='$t2'")"
+other=$([[ "$holder" = bob ]] && echo alice || echo bob)
+out="$(TASK_ACTOR=$other bash task.sh renew "$t2" 2>&1)" && true
+check "renew rejected for non-holder" "claimed by $holder, not $other" "$out"
+out="$(TASK_ACTOR=$holder bash task.sh renew "$t2" 2>&1)"
 check "renew by holder" "renewed" "$out"
 
 # live lease blocks a third claimant
