@@ -22,7 +22,7 @@
 # Usage: agent-watcher.sh /path/to/<name>.env      (or set AGENT_CONFIG=...)
 # The .env is sourced and must define at least: AGENT_NAME, AGENT_KEY_FILE, AGENT_REPO.
 set -uo pipefail
-export PATH="/opt/homebrew/bin:$HOME/.local/bin:$HOME/.claude/local:$HOME/.buzz/bin:/usr/bin:/bin:$PATH"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:$HOME/.claude/local:$HOME/.buzz/bin:/usr/bin:/bin:$PATH"
 
 # launchd starts us with no locale, so Ruby and Python default to US-ASCII. Build
 # tooling that pipes through Ruby dies on the first non-ASCII byte of compiler
@@ -2558,9 +2558,11 @@ while true; do
       # Live steering lifts this: each message gets a worker, but they all deliver
       # through the thread's single RPC owner (steer/followUp), never a second pi
       # process on the same session.
+      # rootpid is set either way: the spawn below records the worker there, and
+      # active_worker_count / stall detection read it under steering too.
+      rootpid="$WORKERS/root-$root_id.pid"
       if ! steers "$AGENT_HARNESS"; then
         case "$spawned_roots" in *" $root_id "*) continue ;; esac
-        rootpid="$WORKERS/root-$root_id.pid"
         if [ -f "$rootpid" ] && kill -0 "$(cat "$rootpid" 2>/dev/null)" 2>/dev/null; then continue; fi
       fi
       # Queue a summon that links a thread with a live turn: left unseen, it is

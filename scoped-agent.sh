@@ -24,7 +24,7 @@
 # membership on the community relay is done by a community admin in the desktop
 # app (the script prints the bot pubkey for exactly that).
 set -euo pipefail
-export PATH="/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:$PATH"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUZZ="${BUZZ_CLI:-buzz}"
