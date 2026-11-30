@@ -50,6 +50,11 @@ just new-agent myproject ~/code/myproject glm-5.3
 members (and verifies), installs the config, launches the watcher in tmux, and
 verifies it is running. Then @mention the bot in its channel.
 
+A bot only reads channels it is a member of. To let an agent read or answer in
+another channel, add it there: `buzz channels add-member --channel <id> --pubkey <bot-pubkey> --role member`.
+`new-agent.sh` also adds the bot to `~/.buzz/agents/peers.txt`; a bot missing from
+that file is ignored when it @-mentions another agent.
+
 Useful commands after that: `just status`, `just logs myproject`,
 `just stop myproject`.
 

@@ -10,12 +10,12 @@
 # Usage:
 #   new-agent.sh <name> --repo <path> --model <m> [--channel <slug|id>]
 #                       [--key <file>] [--persona <file>]
-#   --model is required (no default): router-auto | sonnet | opus | haiku | glm-5.2 | codex
+#   --model is required (no default): router-auto | claude-opus-5-5 | claude-sonnet-5-5 | glm-5.2 | codex (full ids pass through)
 #   Harness follows the model; codex-* ids need AGENT_HARNESS="codex" in the env file.
 # Example:
 #   new-agent.sh myproject --repo ~/code/myproject --key ~/.buzz/myproject-bot.key
 set -euo pipefail
-export PATH="/opt/homebrew/bin:$HOME/.local/bin:$HOME/.claude/local:$HOME/.buzz/bin:/usr/bin:/bin:$PATH"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:$HOME/.claude/local:$HOME/.buzz/bin:/usr/bin:/bin:$PATH"
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 # buzz CLI: PATH first, then ~/.buzz/bin fallback (just setup suggests the symlink).
@@ -46,7 +46,7 @@ badmin() { BUZZ_PRIVATE_KEY="$(cat "$ADMIN_KEY")" "$BUZZ" "$@"; }
 [ -n "$REPO" ] || { echo "--repo is required"; exit 2; }
 # --model is required: no default, so an agent is never silently born on an expensive
 # model.
-[ -n "$MODEL" ] || { echo "--model is required (no default - name it, e.g. --model router-auto). Options: router-auto|sonnet|opus|haiku|glm-5.2|codex|codex-mini|codex-long"; exit 2; }
+[ -n "$MODEL" ] || { echo "--model is required (no default - name it, e.g. --model router-auto). Options: router-auto|claude-opus-5-5|claude-sonnet-5-5|glm-5.2|codex|codex-mini|codex-long"; exit 2; }
 REPO="${REPO/#\~/$HOME}"
 [ -d "$REPO/.git" ] || { echo "repo not a git checkout: $REPO"; exit 2; }
 
@@ -77,6 +77,11 @@ grep -qiE "^$BOT_PUB	" "$ROSTER" 2>/dev/null || printf '%s\t%s\n' "$BOT_PUB" "$N
 # when summoned into another agent's channel. Every watcher reads assist.txt.
 ASSIST="$AGENTS_DIR/assist.txt"; touch "$ASSIST"
 grep -qiE "^$BOT_PUB	" "$ASSIST" 2>/dev/null || printf '%s\t%s\n' "$BOT_PUB" "$NAME" >> "$ASSIST"
+
+# register as a peer (one pubkey per line): watchers ignore @-mentions from bots that
+# are not in peers.txt, so without this other agents cannot summon this one.
+PEERS="$AGENTS_DIR/peers.txt"; touch "$PEERS"
+grep -qixF "$BOT_PUB" "$PEERS" 2>/dev/null || echo "$BOT_PUB" >> "$PEERS"
 
 step "2. bot profile"
 BUZZ_PRIVATE_KEY="$(cat "$KEY")" "$BUZZ" users set-profile --name "$NAME" \
@@ -195,6 +200,6 @@ project context and remember follow-ups in the same thread.
 This agent is primary in #$CHANNEL and summon-only in any other channel it joins (it
 answers a direct @$NAME, then bows out). The other agents are likewise
 summon-only here - they help when you @-mention them, then yield back to @$NAME.
-To make this agent reachable in another channel (as a summon-only guest), add its bot:
+A bot only reads channels it is a member of. To make this agent reachable in another\nchannel (as a summon-only guest), add its bot:
   BUZZ_PRIVATE_KEY=\$(cat ~/.buzz/admin-bot.key) buzz channels add-member --channel <other-id> --pubkey $BOT_PUB --role member
 EOF

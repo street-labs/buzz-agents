@@ -21,7 +21,7 @@
 set -uo pipefail
 
 # Claude Code adapter
-# Model format: claude-sonnet-4-5, claude-opus-4-8, claude-haiku-4-5
+# Model format: claude-sonnet-5-5, claude-opus-5-5, claude-haiku-5-5 (full ids pass through)
 invoke_claude() {
   local out_file="$1" prompt="$2" model="$3" sid="$4" work_dir="$5" system_prompt="$6"
 
@@ -606,9 +606,12 @@ map_model_name() {
     claude)
       # Claude Code uses claude-<tier>-<version> format
       case "$model" in
-        sonnet-4.6|sonnet) echo "claude-sonnet-4-5" ;;  # Latest Sonnet in Claude Code
-        opus-4.8|opus) echo "claude-opus-4-8" ;;
-        haiku-4.5|haiku) echo "claude-haiku-4-5" ;;
+        sonnet) echo "claude-sonnet-5-5" ;;  # bare tier = current model
+        opus) echo "claude-opus-5-5" ;;
+        haiku) echo "claude-haiku-5-5" ;;
+        sonnet-4.6) echo "claude-sonnet-4-5" ;;
+        opus-4.8) echo "claude-opus-4-8" ;;
+        haiku-4.5) echo "claude-haiku-4-5" ;;
         *) echo "$model" ;;  # Pass through if already in right format
       esac
       ;;
@@ -661,9 +664,12 @@ map_model_name() {
       # Model is just the model name without provider prefix
       # Default to openai provider for GLM-5.2 (via PPQ-compatible endpoint)
       case "$model" in
-        sonnet-4.6|sonnet) echo "claude-sonnet-4-5" ;;  # Set GOOSE_PROVIDER=anthropic
-        opus-4.8|opus) echo "claude-opus-4-8" ;;
-        haiku-4.5|haiku) echo "claude-haiku-4-5" ;;
+        sonnet) echo "claude-sonnet-5-5" ;;  # Set GOOSE_PROVIDER=anthropic
+        opus) echo "claude-opus-5-5" ;;
+        haiku) echo "claude-haiku-5-5" ;;
+        sonnet-4.6) echo "claude-sonnet-4-5" ;;
+        opus-4.8) echo "claude-opus-4-8" ;;
+        haiku-4.5) echo "claude-haiku-4-5" ;;
         glm-5.2|glm|glm-5.3) echo "glm-5.3" ;;  # Set GOOSE_PROVIDER=openai (PPQ endpoint)
         *) echo "$model" ;;  # Pass through
       esac
