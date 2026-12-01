@@ -1457,7 +1457,12 @@ wait_with_timeout() {  # $1=pid
 #     one per PROGRESS_MIRROR_MIN_SECS (repeats in between are dropped, not queued)
 #   - explicit agent posts via `buzz messages send` are tool calls, not assistant
 #     text, so they are never mirrored on top of
-mirror_progress() {  # $1=out_file $2=channel_id $3=reply_to_root
+# Optional $4: a run-active flag file. When given, a candidate is only posted
+# while the flag exists (the RPC owner removes it at settle) - this is the
+# freshness check that keeps a superseded intermediate from posting after the
+# final reply.
+mirror_progress() {  # $1=out_file $2=channel_id $3=reply_to_root [$4=active_flag]
+  local out_file="$1" cid="$2" root="$3" active_flag="$4"
   local out_file="$1" cid="$2" root="$3"
   local deadline=$(( $(date +%s) + ${MODEL_TIMEOUT:-600} + 300 ))
   local n_posted=0 last_hash="" last_post=0 total i text hash now
@@ -1494,6 +1499,8 @@ PYEV
       text="$(printf '%s' "${texts[$i]}" | base64 -d 2>/dev/null)"
       printf '%s' "$text" | grep -qE '\[\[(WATCHER:|SKIP)' && continue
       hash="$(printf '%s' "$text" | cksum | cut -d' ' -f1)"
+      # Freshness: the run settled (or hasn't started) - nothing here may post.
+      [ -n "$active_flag" ] && [ ! -f "$active_flag" ] && continue
       n_posted=$((i + 1))
       [ "$hash" = "$last_hash" ] && continue               # dedupe repeated updates
       now="$(date +%s)"
@@ -1841,6 +1848,15 @@ print(max(ts))" 2>/dev/null || echo 0)"
     fi
     [ "$rpc_routing" = "stop" ] || { [ "$_rpc_pub" = "$OWNER" ] || rpc_routing="followup"; }
     rpc_out="$(mktemp)"; rpc_run="$(mktemp)"; rpc_err="$(mktemp)"
+    # Intermediate mirroring for the live-steer path: the owner streams each
+    # completed assistant message to live.jsonl while the run is active.
+    rpc_mirror_pid=""
+    if [ -n "$mirror_pid" ]; then
+      _live_dir="$RPC_STATE/owners/$AGENT_NAME/$channel_id/$root_id"
+      mirror_progress "$_live_dir/live.jsonl" "$channel_id" "$mirror_root" \
+        "$_live_dir/live-active" &
+      rpc_mirror_pid=$!
+    fi
     if python3 "$RPC_OWNER_SCRIPT" submit --state-dir "$RPC_STATE" --agent "$AGENT_NAME" \
          --channel "$channel_id" --root "$root_id" --msg-id "$msg_id" \
          --routing "$rpc_routing" --text "$prompt" --session-id "${turn_sid:-}" \
@@ -1868,6 +1884,9 @@ PY
       echo "[$AGENT_NAME worker-$$] rpc owner delivery failed for $msg_id: $(tail -1 "$rpc_err" 2>/dev/null) - one-shot fallback"
     fi
     rm -f "$rpc_out" "$rpc_run" "$rpc_err"
+    if [ -n "$rpc_mirror_pid" ]; then
+      kill "$rpc_mirror_pid" 2>/dev/null; wait "$rpc_mirror_pid" 2>/dev/null || true
+    fi
   fi
 
   if [ "$rpc_done" = 0 ]; then

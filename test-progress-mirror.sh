@@ -39,9 +39,9 @@ with open(f, 'w') as fh:
 PY
 }
 
-run_mirror() { # $1=timeout_secs $2=MIN_SECS
+run_mirror() { # $1=timeout_secs $2=MIN_SECS [$3=active_flag_file]
   ( PROGRESS_MIRROR_POLL=1 PROGRESS_MIRROR_MIN_SECS="${2:-45}" \
-      mirror_progress "$out_file" chan1 rootX >/dev/null 2>&1 ) &
+      mirror_progress "$out_file" chan1 rootX "${3:-}" >/dev/null 2>&1 ) &
   local pid=$!
   sleep "$1"
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true
@@ -84,5 +84,14 @@ check "throttle drops rapid updates" "1" "$(run_mirror 2 1000)"
 # 5. Single-message turn (the common quick answer): nothing mirrored at all.
 rm -f "$log"; emit "$out_file" "Just the final answer."
 check "no intermediates -> no mirror" "0" "$(run_mirror 2 0)"
+
+# 6. Freshness gate (RPC live path): with the run-active flag present, the
+#    intermediate posts; once the flag is gone (run settled), nothing posts -
+#    a superseded intermediate must not appear after the final reply.
+rm -f "$log"; emit "$out_file" "I'll verify this" "Wren is wrong, fixed."
+flag="$tmp/live-active"; echo x > "$flag"
+check "active run mirrors intermediate" "1" "$(run_mirror 2 0 "$flag")"
+rm -f "$log" "$flag"
+check "settled run suppresses stale intermediate" "0" "$(run_mirror 2 0 "$flag")"
 
 [ "$fails" = 0 ] && echo "all progress-mirror tests passed" || exit 1
