@@ -46,6 +46,11 @@ resolve_ppq_key() {
   [ -n "${PPQ_API_KEY:-}" ] && return 0
   PPQ_API_KEY="$(security find-generic-password -s buzz-agents-ppq -w 2>/dev/null || true)"
   [ -z "$PPQ_API_KEY" ] && PPQ_API_KEY="$(security find-generic-password -s buzz-agents-ppq -w /Library/Keychains/System.keychain 2>/dev/null || true)"
+  # Keychain ACLs can deny non-interactive contexts (tmux server, launchd) even
+  # for items the same user can read in a login shell (rc=36). A 600 key file is
+  # the context-independent fallback of last resort.
+  [ -z "$PPQ_API_KEY" ] && [ -r "$HOME/.buzz/agents/ppq-api-key" ] && \
+    PPQ_API_KEY="$(tr -d '[:space:]' < "$HOME/.buzz/agents/ppq-api-key")"
   export PPQ_API_KEY
 }
 resolve_ppq_key
