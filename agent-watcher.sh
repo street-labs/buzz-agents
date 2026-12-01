@@ -1059,6 +1059,14 @@ stash_artifacts() {  # $1 = worktree, $2 = label (branch or slot name)
   return 0
 }
 
+# The other half of stash_artifacts: a thread resurrected onto its branch gets
+# back the .artifacts/ its slot's recycle moved out (build scripts, fixtures).
+restore_artifacts() {  # $1 = worktree, $2 = branch
+  local src; src="$HOME/.buzz/artifacts/$(printf '%s' "$2" | tr '/ ' '--')"
+  [ -d "$src" ] || return 0
+  mkdir -p "$1/.artifacts" && cp -Rpn "$src/." "$1/.artifacts/"
+}
+
 drop_stale_build() {  # $1 = slot path, before its reset; $2 = the sha it moves to
   local slot="$1" to="$2" dir gitdir from from_t to_t
   [ -n "${SLOT_BUILD_DIR:-}" ] || return 0
@@ -1161,6 +1169,7 @@ create_worktree() {
   # git worktree add does not auto-init submodules.
   git -C "$wt_path" submodule update --init --recursive >/dev/null 2>&1 || true
 
+  [ -n "$prior" ] && { restore_artifacts "$wt_path" "$branch" || echo "[$AGENT_NAME] artifact restore failed for $branch" >&2; }
   set_worktree "$root" "$wt_path" "$branch"
   echo "$wt_path"
 }
@@ -1507,6 +1516,7 @@ worktree_failed() {  # channel root msg
 
 worker() {
   local msg_id="$1" channel_id="$2" content="$3" root_id="$4" threaded="$5" directly="$6" msgs="$7"
+  local quiet_ping=0; case "$3" in *"no need to reply here"*) quiet_ping=1 ;; esac
 
   # Mark worker as running
   echo $$ > "$WORKERS/$msg_id.pid"
@@ -2001,6 +2011,12 @@ PY
   # answer to a message meant for someone else, and nudging it forces a "that's for
   # builder" post into the thread.
   [ "$reply" = "null" ] && reply=""
+  # A ping that says "no need to reply here" (pr-watcher's CI and conflict relays)
+  # wants the work, not an answer: drop the reply and end the turn silently.
+  if [ "$quiet_ping" = 1 ] && [ "$watcher_action" != "mute" ]; then
+    [ -n "$reply" ] && echo "[$AGENT_NAME worker-$$] dropped reply to no-reply ping $msg_id"
+    reply=""; directly=0
+  fi
   if [ -z "$reply" ] && [ "${REPLY_GUARD:-1}" = "1" ] && [ "$watcher_action" != "mute" ] && [ "$directly" = "1" ]; then
     echo "[$AGENT_NAME worker-$$] empty reply on $msg_id - re-prompting once (reply guard)"
     local retry_out retry_sid eff_sid
