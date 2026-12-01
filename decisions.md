@@ -227,3 +227,11 @@ recovers via the resume protocol.
   lines.
 
 <!-- Decision entries appear below, oldest first. -->
+
+## 2026-12-01 — Suppress empty-reply placeholders; 👀 ack for direct empty turns
+
+A turn that ran but produced no reply is not a user-facing error. Instead of
+posting the "(no reply produced)" placeholder, the watcher acknowledges a
+direct ask with a 👀 reaction and leaves failure details in the watcher log.
+Follow-along turns keep staying fully silent. Reason: empty placeholders add
+thread noise without information; the reaction says "seen, nothing to say".
