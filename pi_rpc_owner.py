@@ -318,8 +318,31 @@ class PiOwner(Owner):
             return {"success": False, "error": err}
         return self.await_response(cid, timeout) or {"success": False, "error": "timeout"}
 
+    # Live mirror stream: completed assistant messages, one JSONL event per
+    # line, so the watcher can post intermediate progress while the run is
+    # still active. live-active exists only while a run is in flight and is
+    # the watcher's freshness gate: no mirroring after settle.
+    def live_path(self):
+        return os.path.join(self.odir, "live.jsonl")
+
+    def live_flag(self):
+        return os.path.join(self.odir, "live-active")
+
+    def _live_reset(self):
+        try:
+            open(self.live_path(), "w").close()
+            open(self.live_flag(), "w").write(str(time.time()))
+        except OSError:
+            pass
+
+    def _live_end(self):
+        try:
+            os.remove(self.live_flag())
+        except OSError:
+            pass
+
     def handshake(self):
-        self.text, self.usage = [], []
+        self.texts, self.buf, self.usage = [], [], []
         # Batch rapid owner follow-ups: all queued steering messages are
         # delivered together at the next steering boundary.
         self.cmd({"type": "set_steering_mode", "mode": "all"})
@@ -333,11 +356,27 @@ class PiOwner(Owner):
             self.responses[rec["id"]] = rec
         elif rtype == "agent_start":
             if self.begin_run():
-                self.text, self.usage = [], []
+                self.texts, self.buf, self.usage = [], [], []
+                self._live_reset()
         elif rtype == "message_update":
             evd = rec.get("assistantMessageEvent") or {}
             if evd.get("type") == "text_delta":
-                self.text.append(evd.get("delta", ""))
+                self.buf.append(evd.get("delta", ""))
+        elif rtype == "message_end":
+            msg = rec.get("message") or {}
+            if msg.get("role") == "assistant":
+                text = "".join(c.get("text", "") for c in msg.get("content") or []
+                               if c.get("type") == "text")
+                if text:
+                    self.texts.append(text)
+                    try:
+                        with open(self.live_path(), "a") as f:
+                            f.write(json.dumps({"type": "message_end", "message": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": text}]}}) + "\n")
+                    except OSError:
+                        pass
+                self.buf = []
         elif rtype == "turn_end":
             # Real cost accounting: pi json-mode cost extraction reads
             # turn_end usage; accumulate the same here per run.
@@ -349,7 +388,11 @@ class PiOwner(Owner):
             # and steering can follow agent_end.
             if not self.session_id:
                 threading.Thread(target=self._fetch_sid, daemon=True).start()
-            text, usage = "".join(self.text), list(self.usage)
+            # Steering yields several assistant messages per run; post only
+            # the final one. Buffered deltas cover an abort mid-message.
+            self._live_end()
+            text = self.texts[-1] if self.texts else "".join(self.buf)
+            usage = list(self.usage)
             self.settle(rec.get("aborted"), text, usage, self.pi_out(text, usage))
 
     def _fetch_sid(self):
