@@ -42,11 +42,13 @@ export LC_ALL="${LC_ALL:-en_US.UTF-8}"
 # the user's login keychain first, then the System keychain (auto-unlocked at boot,
 # readable over SSH). Learned from a production
 # empty-reply outage after a relay upgrade.
-if [ -z "${PPQ_API_KEY:-}" ]; then
+resolve_ppq_key() {
+  [ -n "${PPQ_API_KEY:-}" ] && return 0
   PPQ_API_KEY="$(security find-generic-password -s buzz-agents-ppq -w 2>/dev/null || true)"
   [ -z "$PPQ_API_KEY" ] && PPQ_API_KEY="$(security find-generic-password -s buzz-agents-ppq -w /Library/Keychains/System.keychain 2>/dev/null || true)"
   export PPQ_API_KEY
-fi
+}
+resolve_ppq_key
 
 # Use 1h cache TTL (instead of default 5min ephemeral) so cache survives gaps between
 # agent turns. Without this, multiple concurrent agents thrash the 5min cache, causing
@@ -85,6 +87,15 @@ type ppq_alert         >/dev/null 2>&1 || ppq_alert()         { return 0; }
 if type ppq_agent_key >/dev/null 2>&1; then
   agent_ppq_key="$(ppq_agent_key "$AGENT_NAME" 2>/dev/null || true)"
   [ -n "$agent_ppq_key" ] && export PPQ_API_KEY="$agent_ppq_key"
+fi
+# An env file that resolves its own keychain item can clobber PPQ_API_KEY to
+# empty on a transient lookup failure (e.g. borg.env at a boot-time restart);
+# that silently runs every live-steer turn keyless and posts empty replies.
+# Re-resolve the shared key and refuse to start keyless instead.
+resolve_ppq_key
+if [ -z "${PPQ_API_KEY:-}" ]; then
+  echo "agent-watcher: no PPQ_API_KEY after keychain fallback - refusing to start" >&2
+  exit 1
 fi
 
 AGENT_HARNESS="${AGENT_HARNESS:-claude}"                # claude (default) | pi | goose
