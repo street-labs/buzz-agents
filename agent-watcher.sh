@@ -1462,8 +1462,7 @@ wait_with_timeout() {  # $1=pid
 # freshness check that keeps a superseded intermediate from posting after the
 # final reply.
 mirror_progress() {  # $1=out_file $2=channel_id $3=reply_to_root [$4=active_flag]
-  local out_file="$1" cid="$2" root="$3" active_flag="$4"
-  local out_file="$1" cid="$2" root="$3"
+  local out_file="$1" cid="$2" root="$3" active_flag="${4:-}"
   local deadline=$(( $(date +%s) + ${MODEL_TIMEOUT:-600} + 300 ))
   local n_posted=0 last_hash="" last_post=0 total i text hash now
   while [ "$(date +%s)" -lt "$deadline" ]; do
