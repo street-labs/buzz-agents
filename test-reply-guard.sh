@@ -3,8 +3,11 @@
 # turns stay silent on purpose: no re-prompt, no placeholder. Run: bash test-reply-guard.sh
 set -u
 cd "$(dirname "$0")"
-block="$(sed -n '/# Reply guard (mirrors/,/no reply produced - check/p' agent-watcher.sh)"
-printf '%s' "$block" | grep -q 'no reply produced' || { echo "FAIL: could not extract guard block"; exit 1; }
+# Extract from the reply-guard comment through the closing fi of the
+# acknowledge-without-posting block (the first 'return 0' after its echo).
+block="$(awk '/# Reply guard \(mirrors/{f=1} f{print} /acknowledged without posting/{a=1} a && /^  fi$/{exit}' agent-watcher.sh)"
+printf '%s' "$block" | grep -q 'acknowledged without posting' || { echo "FAIL: could not extract guard block"; exit 1; }
+printf '%s' "$block" | grep -Fq 'no reply produced' && { echo "FAIL: placeholder restored"; exit 1; }
 eval "guard() { $block
 }"
 marker="$(mktemp)"
@@ -12,6 +15,9 @@ invoke_harness() { echo 1 > "$marker"; }  # the watcher backgrounds this, so a v
 wait_with_timeout() { :; }
 extract_harness_field() { :; }
 set_session() { :; }
+BUZZ=buzz
+reactions() { :; }
+WORKERS=$(mktemp -d)
 AGENT_NAME=t; STATE=/tmp; msg_id=m; turn_harness=x; harness_model=x; work_dir=.; SYSTEM_PROMPT=x
 on_fallback=0; new_sid=; sid=; root_id=r
 
@@ -25,7 +31,7 @@ check() { # name, directly, input reply, watcher action, want prompted, want rep
   fi
 }
 check "untagged, silent -> nothing"       0 ""     ""     0 ""
-check "tagged, silent -> guard fires"     1 ""     ""     1 "(no reply produced"
+check "tagged, silent -> guard fires, acks without placeholder" 1 ""     ""     1 ""
 check "tagged, bare mute -> no guard"     1 ""     "mute" 0 ""
 check "untagged, answered -> untouched"   0 "hi"   ""     0 "hi"
 check "tagged, answered -> untouched"     1 "hi"   ""     0 "hi"

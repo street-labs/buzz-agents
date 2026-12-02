@@ -46,6 +46,11 @@ resolve_ppq_key() {
   [ -n "${PPQ_API_KEY:-}" ] && return 0
   PPQ_API_KEY="$(security find-generic-password -s buzz-agents-ppq -w 2>/dev/null || true)"
   [ -z "$PPQ_API_KEY" ] && PPQ_API_KEY="$(security find-generic-password -s buzz-agents-ppq -w /Library/Keychains/System.keychain 2>/dev/null || true)"
+  # Keychain ACLs can deny non-interactive contexts (tmux server, launchd) even
+  # for items the same user can read in a login shell (rc=36). A 600 key file is
+  # the context-independent fallback of last resort.
+  [ -z "$PPQ_API_KEY" ] && [ -r "$HOME/.buzz/agents/ppq-api-key" ] && \
+    PPQ_API_KEY="$(tr -d '[:space:]' < "$HOME/.buzz/agents/ppq-api-key")"
   export PPQ_API_KEY
 }
 resolve_ppq_key
@@ -2034,8 +2039,8 @@ PY
 
   # Reply guard (mirrors upstream buzz-agent's BUZZ_AGENT_REQUIRE_REPLY): a turn that
   # ran but produced no visible reply is almost always a silent model turn (deepseek
-  # thinking-only turns, 2026-08-06). Nudge the same session once before falling back
-  # to the "(no reply produced)" placeholder.
+  # thinking-only turns, 2026-08-06). Nudge the same session once before acknowledging
+  # the message without posting.
   # Only when this message addressed us: on a follow-along turn, silence is the right
   # answer to a message meant for someone else, and nudging it forces a "that's for
   # builder" post into the thread.
@@ -2061,9 +2066,18 @@ PY
     [ -n "$retry_sid" ] && [ "$on_fallback" = 0 ] && { new_sid="$retry_sid"; set_session "$root_id" "$new_sid"; }
   fi
 
-  [ -n "$reply" ] || [ "$watcher_action" = "mute" ] || [ "$directly" != "1" ] || reply="(no reply produced - check $STATE logs)"
-
   reply_target="$root_id"; [ -z "$reply_target" ] && reply_target="$msg_id"
+
+  # Empty output is not a user-facing error. For a direct ask, keep the seen
+  # acknowledgement and leave the failure details in the watcher log instead of
+  # posting a placeholder. (Follow-along silence is handled below: no ack.)
+  if { [ -z "$reply" ] || [ "$reply" = "null" ]; } && [ "$directly" = "1" ] && [ "$watcher_action" != "mute" ]; then
+    echo "[$AGENT_NAME worker-$$] empty reply on $msg_id - acknowledged without posting"
+    "$BUZZ" reactions add --event "$reply_target" --emoji '👀' >/dev/null 2>&1 || true
+    "$BUZZ" reactions remove --event "$reply_target" --emoji '⏳' >/dev/null 2>&1 || true
+    rm -f "$WORKERS/$msg_id.pid" "$WORKERS/root-$root_id.pid"
+    return 0
+  fi
 
   # Silent follow-along turn: post nothing, keep following the thread.
   if [ -z "$reply" ] && [ "$watcher_action" != "mute" ]; then
