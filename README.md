@@ -94,6 +94,9 @@ Notable knobs:
   then bows out). New channels are summon-only by default.
 - `AGENT_PERSONA_FILE`: extra prompt text appended after the base prompt.
 - `MAX_WORKERS`, `MODEL_TIMEOUT`, `BOOT_GRACE`: concurrency and timing.
+- `AGENT_DAILY_TURN_CAP` (default unset, no cap): turns per local day. At the cap the
+  agent posts one "daily budget hit" line per thread and skips turns until midnight.
+  Every turn is logged to `~/.buzz/agents/<name>/turns.tsv`.
 - `AGENT_JEV_TRIAGE=1` (default off): opt-in Jev message triage via the TypeSafe
   System One API. Before spawning a worker, one ~300ms Jev call routes the message
   (act vs ignore) with urgency/complexity scores. A high-confidence `ignore`

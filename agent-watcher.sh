@@ -702,6 +702,19 @@ set_lastturn() {  # $1=root $2=ts
   ) 200>"$LASTTURN.lock"
 }
 
+# Daily turn cap (AGENT_DAILY_TURN_CAP): turns per agent per local day. Every turn is
+# logged to $STATE/turns.tsv (day, time, channel, root, message) so usage is visible
+# with or without a cap. Unset = no cap.
+daily_turn_ok() {  # $1=channel $2=root $3=msg id; logs the turn, or returns 1 at the cap
+  local day; day="$(date +%F)"
+  (
+    flock 200
+    n="$(grep -c "^$day	" "$STATE/turns.tsv" 2>/dev/null)"
+    [ -n "${AGENT_DAILY_TURN_CAP:-}" ] && [ "${n:-0}" -ge "$AGENT_DAILY_TURN_CAP" ] && exit 1
+    printf '%s\t%s\t%s\t%s\t%s\n' "$day" "$(date +%T)" "$1" "$2" "$3" >> "$STATE/turns.tsv"
+  ) 200>"$STATE/turns.tsv.lock"
+}
+
 # Drop the harness session and delta-context watermark for a thread. The worktree
 # stays intact; durable state should already be on disk there.
 reset_thread_session() {  # $1=root
@@ -1600,6 +1613,19 @@ worker() {
     flock 200
     grep -qxF "$msg_id" "$SEEN" 2>/dev/null || echo "$msg_id" >> "$SEEN"
   ) 200>"$SEEN.lock"
+
+  # Daily budget: at the cap, one budget line per thread per day, then silence until
+  # midnight. The message stays seen, so it does not fire tomorrow.
+  if ! daily_turn_ok "$channel_id" "$root_id" "$msg_id"; then
+    echo "[$AGENT_NAME worker-$$] daily turn cap ($AGENT_DAILY_TURN_CAP) hit - skipping $msg_id"
+    local note="$(date +%F) ${root_id:-$msg_id}"
+    if ! grep -qxF "$note" "$STATE/cap-notified" 2>/dev/null; then
+      echo "$note" >> "$STATE/cap-notified"
+      "$BUZZ" messages send --channel "$channel_id" --reply-to "${root_id:-$msg_id}" --content "$AGENT_NAME: daily budget hit ($AGENT_DAILY_TURN_CAP turns), resets tomorrow." >/dev/null 2>&1 || true
+    fi
+    rm -f "$WORKERS/$msg_id.pid" "$WORKERS/root-$root_id.pid"
+    return
+  fi
 
   if [ "$directly" = "1" ]; then verb="handling"; else verb="following"; fi
   echo "[$AGENT_NAME worker-$$] $verb $msg_id (root=$root_id)"
