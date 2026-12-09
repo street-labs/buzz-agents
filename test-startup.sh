@@ -10,4 +10,6 @@ printf 'AGENT_NAME=smoke\nAGENT_KEY_FILE=%s/key\nAGENT_REPO=%s\nBUZZ_RELAY_URL=h
 HOME="$T" bash "$T/.buzz/agents/agent-watcher.sh" "$T/smoke.env" > "$T/out" 2>&1 & pid=$!
 sleep 8; kill "$pid" 2>/dev/null; pkill -P "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
 if grep -E 'unbound variable|syntax error|command not found' "$T/out"; then echo "FAIL: watcher startup"; exit 1; fi
+# No agent needs a PPQ key to start (the smoke env has none, and HOME hides any key file).
+if grep -q 'refusing to start' "$T/out"; then echo "FAIL: watcher refused to start without a PPQ key"; exit 1; fi
 echo ok
