@@ -97,15 +97,10 @@ fi
 # empty on a transient lookup failure (e.g. borg.env at a boot-time restart);
 # that silently runs every live-steer turn keyless and posts empty replies.
 # Re-resolve the shared key and refuse to start keyless instead.
-# Only pi and goose turns use PPQ; a claude/codex/cursor agent on a plan has no key
-# and must still start.
+# PPQ is one provider among several, never a requirement: pi falls back to its own
+# auth.json, and claude/codex/cursor do not use it. Warn, do not refuse.
 resolve_ppq_key
-case " ${AGENT_HARNESS:-claude} ${AGENT_FALLBACK_HARNESS:-} " in *" pi "*|*" goose "*)
-  if [ -z "${PPQ_API_KEY:-}" ]; then
-    echo "agent-watcher: no PPQ_API_KEY after keychain fallback - refusing to start" >&2
-    exit 1
-  fi ;;
-esac
+[ -z "${PPQ_API_KEY:-}" ] && echo "agent-watcher: no PPQ_API_KEY - PPQ-backed models will fail, others are unaffected" >&2
 
 AGENT_HARNESS="${AGENT_HARNESS:-claude}"                # claude (default) | pi | goose
 # No default model. A silent fallback to sonnet once drained the PPQ balance (2026-07-16);
