@@ -1474,9 +1474,9 @@ wait_with_timeout() {  # $1=pid
 }
 
 # Mirror intermediate assistant progress into the active thread while the harness
-# streams its --mode json event stream into out_file. Runs in the background; the
+# streams its JSONL event stream (pi/omp, cursor) into out_file. Runs in the background; the
 # worker kills it when the turn ends. Guarantees:
-#   - only COMPLETED assistant text messages are candidates (message_end events);
+#   - only COMPLETED assistant text messages are candidates (message_end / assistant events);
 #     thinking blocks and tool calls/results are never mirrored
 #   - one-behind lag: an update is posted only once a LATER assistant message has
 #     arrived, so the final reply is never mirrored here - the closing path posts
@@ -1508,7 +1508,7 @@ for line in open(sys.argv[1], errors='replace'):
         ev = json.loads(line)
     except Exception:
         continue
-    if ev.get('type') != 'message_end':
+    if ev.get('type') not in ('message_end', 'assistant'):  # pi/omp, cursor
         continue
     msg = ev.get('message') or {}
     if msg.get('role') != 'assistant':
@@ -1966,7 +1966,16 @@ PY
       out_file="$(mktemp)"
       echo "[$AGENT_NAME worker-$$] retrying on $turn_harness ($harness_model), bridge $(printf '%s' "$bridge" | wc -c | tr -d ' ') chars"
       invoke_harness "$turn_harness" "$out_file" "$(printf '%s\n\n---\n\n%s' "$bridge" "$prompt")" "$harness_model" "" "$work_dir" "$SYSTEM_PROMPT" &
-      wait_with_timeout $!
+      fallback_pid=$!
+      # The primary's mirror is dead and watched the old out_file; give the retry its own.
+      if [ -n "$mirror_pid" ]; then
+        mirror_progress "$out_file" "$channel_id" "$mirror_root" &
+        mirror_pid=$!
+      fi
+      wait_with_timeout "$fallback_pid"
+      if [ -n "$mirror_pid" ]; then
+        kill "$mirror_pid" 2>/dev/null; wait "$mirror_pid" 2>/dev/null || true
+      fi
       reply="$(extract_harness_field "$turn_harness" "$out_file" result)"
       new_sid=""; on_fallback=1   # do not overwrite the primary's session id with the fallback's
       cost_data="$(extract_harness_field "$turn_harness" "$out_file" cost)"

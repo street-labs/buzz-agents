@@ -94,4 +94,39 @@ check "active run mirrors intermediate" "1" "$(run_mirror 2 0 "$flag")"
 rm -f "$log" "$flag"
 check "settled run suppresses stale intermediate" "0" "$(run_mirror 2 0 "$flag")"
 
+# 7. Cursor: run the real adapter against a stub cursor-agent that behaves like the CLI:
+#    json mode glues every assistant text into one result, stream-json emits one
+#    assistant event per message and then that same glued result.
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/cursor-agent" <<'STUB'
+#!/usr/bin/env bash
+result='{"type":"result","subtype":"success","result":"step onestep twodone","session_id":"c1","usage":{"inputTokens":8,"outputTokens":2}}'
+case "$*" in *"--output-format stream-json"*)
+  echo '{"type":"system","subtype":"init","session_id":"c1"}'
+  echo '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"the prompt"}]}}'
+  for t in "step one" "step two" "done"; do
+    echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"'"$t"'"}]}}'
+    [ "$t" = done ] || echo '{"type":"tool_call","subtype":"completed","call_id":"x"}'
+  done ;;
+esac
+[ -n "${STUB_KILLED:-}" ] || echo "$result"
+STUB
+chmod +x "$tmp/bin/cursor-agent"
+adapter() ( . ./harness-adapters.sh; PATH="$tmp/bin:$PATH"; "$@" )
+field() { adapter extract_harness_field cursor "$out_file" "$1"; }
+
+rm -f "$log"; adapter invoke_cursor "$out_file" prompt model "" "$tmp" sys
+check "cursor reply is the last message only" "done" "$(field result)"
+check "cursor session id survives" "c1" "$(field session_id)"
+check "cursor usage survives" "0.0:10" "$(field cost)"
+check "cursor intermediates mirror" "2" "$(run_mirror 2 0)"
+check "cursor prompt and reply not mirrored" "step one
+step two" "$(posts)"
+# A turn killed mid-stream has no result event: its last narration is not a reply.
+STUB_KILLED=1 adapter invoke_cursor "$out_file" prompt model "" "$tmp" sys
+check "cursor killed turn has no reply" "" "$(field result)"
+# Single-object output (an error with no assistant events) still reads.
+echo '{"type":"result","result":"You hit your limit","session_id":"c1"}' > "$out_file"
+check "cursor bare result still reads" "You hit your limit" "$(field result)"
+
 [ "$fails" = 0 ] && echo "all progress-mirror tests passed" || exit 1
