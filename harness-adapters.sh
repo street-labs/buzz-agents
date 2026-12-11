@@ -269,7 +269,9 @@ invoke_cursor() {
   # --force: allow tool calls without prompting, the equivalent of codex's
   # --dangerously-bypass-approvals-and-sandbox. Without it the turn blocks on approval and
   # times out headlessly.
-  local flags="--print --output-format json --force --model \"\$model\""
+  # stream-json, not json: json's result is every assistant text of the turn glued together
+  # with no separator, so narration and reply post as one message.
+  local flags="--print --output-format stream-json --force --model \"\$model\""
   # No effort flag: Cursor encodes it in the model slug (claude-opus-5-thinking-high), so
   # AGENT_EFFORT does not apply here.
 
@@ -535,26 +537,25 @@ print(f'0.0:{total}')
       fi
       ;;
     cursor)
-      # `--print --output-format json` emits one result object:
+      # stream-json emits one {"type":"assistant"} event per message, then
       #   {"type":"result","subtype":"success","result":"...","session_id":"...", ...}
-      # Some builds stream NDJSON instead, so try the whole file first and fall back to
-      # scanning lines for the result event.
+      # whose result is all of those texts glued together. The reply is the last assistant
+      # text; fall back to result when there was none. No result event means the turn was
+      # killed mid-stream, so there is no reply.
       if [ "$field" = "result" ] || [ "$field" = "session_id" ]; then
         python3 -c "
 import json, sys
 key = 'result' if '$field' == 'result' else 'session_id'
-raw = open('$json_file').read()
-val = ''
-try:
-    d = json.loads(raw)
-    if isinstance(d, dict):
-        val = d.get(key) or ''
-except Exception:
-    for line in raw.splitlines():
-        try: ev = json.loads(line)
-        except Exception: continue
-        if isinstance(ev, dict) and ev.get('type') == 'result':
-            val = ev.get(key) or ''
+val = last = ''
+for line in open('$json_file'):
+    try: ev = json.loads(line)
+    except Exception: continue
+    if not isinstance(ev, dict): continue
+    if ev.get('type') == 'assistant':
+        content = (ev.get('message') or {}).get('content') or []
+        last = ''.join(c.get('text', '') for c in content if c.get('type') == 'text').strip() or last
+    elif ev.get('type') == 'result':
+        val = (key == 'result' and last) or ev.get(key) or ''
 print(val)
 " 2>/dev/null
       elif [ "$field" = "cost" ]; then
