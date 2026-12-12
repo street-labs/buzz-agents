@@ -174,6 +174,18 @@ export SALON_SPEAK_MIN SALON_CONF_MIN SALON_AGENT_CONF_MIN
 SALON_TAP_PREFIX="${SALON_TAP_PREFIX:-[salon tap]}"
 SALON_ARBITER_SCRIPT="${SALON_ARBITER_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/salon-arbiter.py}"
 SALON_LLM_RUNG="${SALON_LLM_RUNG:-1}"   # fall back to a one-shot harness call when Jev is unavailable
+
+# --- Comms layer (opt-in final-message restyle; see comms-restyle.py) ---
+# Pipeline: final draft + bounded recent thread -> gate (skip trivial acks) ->
+# restyler (per-agent persona, facts preserved). Off by default: byte-identical
+# sends. Fail-open: any failure posts the raw draft exactly once. Shadow mode
+# logs the verdict without touching the reply. "local" gates via the TypeSafe
+# SystemOne endpoint; "hosted" gates via an OpenAI-compatible endpoint (thread
+# content leaves the machine, hence the explicit mode).
+COMMS_MODE="${COMMS_MODE:-off}"            # off | hosted | local
+COMMS_SHADOW="${COMMS_SHADOW:-0}"          # 1 = log only, never post the rewrite
+COMMS_SCRIPT="${COMMS_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/comms-restyle.py}"
+COMMS_LOG="${COMMS_LOG:-$HOME/.buzz/agents/${AGENT_NAME:-agent}/comms.log}"
 is_salon_channel() {  # $1=channel id
   case " $AGENT_SALON_CHANNELS " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
@@ -2168,6 +2180,26 @@ except Exception:
   # Remove 👀 from thread root before posting final reaction
   "$BUZZ" reactions remove --event "$reply_target" --emoji '👀' >/dev/null 2>&1 || true
   "$BUZZ" reactions remove --event "$reply_target" --emoji '⏳' >/dev/null 2>&1 || true
+
+  # Comms layer hook: optional restyle of the final draft (opt-in, fail-open).
+  # Applies to the text reply only; reply-to, mentions, and media sends are untouched.
+  if [ "$COMMS_MODE" != "off" ] && [ "$watcher_action" != "mute" ] && [ -f "$COMMS_SCRIPT" ]; then
+    comms_json="$(printf '%s' "${THREAD_JSON:-}" | COMMS_MODE="$COMMS_MODE" python3 "$COMMS_SCRIPT" "$reply" - 2>/dev/null)" || comms_json=""
+    comms_restyled="$(printf '%s' "$comms_json" | python3 -c '
+import sys, json
+try:
+    v = json.load(sys.stdin)
+    r = v.get("restyled")
+    print(r if isinstance(r, str) and r.strip() else "")
+except Exception:
+    print("")' 2>/dev/null)"
+    if [ -n "$comms_restyled" ] && [ "$COMMS_SHADOW" != "1" ]; then
+      echo "[$AGENT_NAME worker-$$] comms restyle applied for $msg_id"
+      reply="$comms_restyled"
+    fi
+    mkdir -p "$(dirname "$COMMS_LOG")" 2>/dev/null || true
+    printf '%s\t%s\t%s\n' "$(date +%s)" "$root_id" "${comms_json:-{}}" >> "$COMMS_LOG" 2>/dev/null || true
+  fi
 
   # Capture both streams: the CLI reports failures as JSON on stdout, so redirecting
   # into a variable is the only way to learn why a post was rejected. Discarding it
