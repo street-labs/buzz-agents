@@ -15,6 +15,7 @@
 # Example:
 #   new-agent.sh myproject --repo ~/code/myproject --key ~/.buzz/myproject-bot.key
 set -euo pipefail
+unset BUZZ_AUTH_TAG  # belongs to the calling agent's key; buzz rejects it with any other
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:$HOME/.claude/local:$HOME/.buzz/bin:/usr/bin:/bin:$PATH"
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -145,6 +146,7 @@ fi
 step "6. install base prompt + watcher + config"
 cp "$SRC_DIR/base-agent-prompt.md" "$AGENTS_DIR/base-agent-prompt.md"
 cp "$SRC_DIR/agent-watcher.sh" "$AGENTS_DIR/agent-watcher.sh"; chmod +x "$AGENTS_DIR/agent-watcher.sh"
+cp "$SRC_DIR/claim-agent.py" "$AGENTS_DIR/claim-agent.py" 2>/dev/null || true
 cp "$SRC_DIR/jev-triage.py" "$AGENTS_DIR/jev-triage.py" 2>/dev/null || true
 cp "$SRC_DIR/jev-stall.py" "$AGENTS_DIR/jev-stall.py" 2>/dev/null || true
 cp "$SRC_DIR/salon-arbiter.py" "$AGENTS_DIR/salon-arbiter.py" 2>/dev/null || true
@@ -202,4 +204,8 @@ answers a direct @$NAME, then bows out). The other agents are likewise
 summon-only here - they help when you @-mention them, then yield back to @$NAME.
 A bot only reads channels it is a member of. To make this agent reachable in another\nchannel (as a summon-only guest), add its bot:
   BUZZ_PRIVATE_KEY=\$(cat ~/.buzz/admin-bot.key) buzz channels add-member --channel <other-id> --pubkey $BOT_PUB --role member
+
+To have Buzz recognise $NAME as your agent, run this yourself in a terminal (it asks for
+your private key), then restart the watcher:
+  python3 $AGENTS_DIR/claim-agent.py $CONF
 EOF

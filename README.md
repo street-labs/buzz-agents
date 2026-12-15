@@ -15,6 +15,7 @@ Distilled from a production multi-agent workspace. All operator-specific config
 | `agent-watcher.sh` | The generic, config-driven watcher. One script runs every agent. Polls for @mentions, spawns a worker per message (up to `MAX_WORKERS`), gives each thread its own worktree + resumed harness session, posts replies back to the channel. |
 | `harness-adapters.sh` | Uniform interface over Claude Code / pi / Goose. Sourced by the watcher; switch harnesses per-agent with two env lines. |
 | `base-agent-prompt.md` | Operating rules appended to every turn: verify-before-claim, git guardrail, progress updates, token economy, multi-agent etiquette, context controls. |
+| `claim-agent.py` | Signs a bot as yours (NIP-OA owner tag + agent record), so Buzz treats it as an owned agent. Run it as `just claim <name>`. |
 | `new-agent.sh` | Scaffolder: mints/reuses a bot key, creates the channel, adds owner + bot as members (verified), sets up the worktree, writes the config, launches in tmux, verifies. |
 | `scoped-agent.sh` | Community-relay variant: fresh scoped key, invite-claim membership (no local admin key needed), `sandbox-exec` seatbelt profile (writes denied outside the worktree), hardened non-technical-audience persona. Prints the macOS-user steps it cannot do for you. |
 | `agent-job.sh` | Runs a long job (build, test suite) detached and reports how it ended into the thread — including when the job is killed without finishing. The watcher polls it once per cycle. |
@@ -54,6 +55,11 @@ A bot only reads channels it is a member of. To let an agent read or answer in
 another channel, add it there: `buzz channels add-member --channel <id> --pubkey <bot-pubkey> --role member`.
 `new-agent.sh` also adds the bot to `~/.buzz/agents/peers.txt`; a bot missing from
 that file is ignored when it @-mentions another agent.
+
+To have Buzz recognise the bot as your agent, run `just claim myproject` in a terminal
+and restart its watcher. It asks for your private key, uses it to sign that the bot is
+yours, and saves only the signature, as `AGENT_AUTH_TAG` in the bot's config. Your key is
+never stored. The relay records a bot's owner once and does not let it change.
 
 Useful commands after that: `just status`, `just logs myproject`,
 `just stop myproject`.

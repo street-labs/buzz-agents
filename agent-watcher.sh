@@ -226,6 +226,40 @@ BUZZ="$(command -v buzz || echo "$HOME/.buzz/bin/buzz")"
 export OWNER="${OWNER:?Set OWNER to the human owner hex pubkey (nak key public <your-nsec>)}"  # agents add this key on channel create
 BOT_PUB="$(nak key public "$(cat "$AGENT_KEY_FILE")" 2>/dev/null)"
 
+# Owner attestation (NIP-OA): AGENT_AUTH_TAG is OWNER's signature over this bot's pubkey,
+# written by claim-agent.py. The buzz CLI attaches BUZZ_AUTH_TAG to everything it sends,
+# and fails every command if the tag is bad, so check it here and run unclaimed instead.
+# Always cleared first: a watcher started from another agent's shell inherits that bot's tag.
+unset BUZZ_AUTH_TAG
+if [ -n "${AGENT_AUTH_TAG:-}" ]; then
+  if _why="$(python3 "${CLAIM_AGENT:-$HOME/.buzz/agents/claim-agent.py}" --check "$AGENT_AUTH_TAG" "$BOT_PUB" "$OWNER" 2>&1)"; then
+    export BUZZ_AUTH_TAG="$AGENT_AUTH_TAG"
+  else
+    echo "[$AGENT_NAME] ignoring AGENT_AUTH_TAG, running unclaimed: $_why" >&2
+  fi
+fi
+
+# Buzz reads a bot's owner from its profile, so republish the profile if the tag is not on
+# it yet. set-profile keeps the other fields; it needs one passed, so pass the name back.
+publish_owner_tag() {
+  [ -n "${BUZZ_AUTH_TAG:-}" ] || return 0
+  local owned prof name
+  owned="$("$BUZZ" users get --name "$AGENT_NAME" --owner "$OWNER" 2>/dev/null)" || return 0
+  prof="$("$BUZZ" users get --pubkey "$BOT_PUB" 2>/dev/null)" || return 0
+  name="$(python3 -c '
+import sys, json
+owned, prof, me, name = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3], sys.argv[4]
+if not any(p.get("pubkey") == me and p.get("verification") == "verified" for p in owned):
+    p = prof[0] if prof else {}
+    print(p.get("display_name") or p.get("name") or name)' "$owned" "$prof" "$BOT_PUB" "$AGENT_NAME" 2>/dev/null)"
+  [ -n "$name" ] || return 0
+  if "$BUZZ" users set-profile --name "$name" >/dev/null 2>&1; then
+    echo "[$AGENT_NAME] published owner tag on profile"
+  else
+    echo "[$AGENT_NAME] could not publish owner tag on profile - will retry at next start" >&2
+  fi
+}
+
 STATE="$HOME/.buzz/agents/$AGENT_NAME"; mkdir -p "$STATE"
 RPC_STATE="$STATE/rpc-owners"; mkdir -p "$RPC_STATE"
 
@@ -2580,6 +2614,7 @@ except: pass' "$boot_cutoff" >> "$SEEN"
 "
 done
 "$BUZZ" users set-presence --status online >/dev/null 2>&1 || true
+publish_owner_tag
 write_channel_map
 prune_worktrees
 last_prune=$(date +%s)
