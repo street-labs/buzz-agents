@@ -24,6 +24,7 @@
 # membership on the community relay is done by a community admin in the desktop
 # app (the script prints the bot pubkey for exactly that).
 set -euo pipefail
+unset BUZZ_AUTH_TAG  # belongs to the calling agent's key; buzz rejects it with any other
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
