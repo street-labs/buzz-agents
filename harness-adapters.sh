@@ -34,6 +34,8 @@ invoke_claude() {
   [ -n "${AGENT_AUTOCOMPACT:-}" ] && base_cmd="$base_cmd --autocompact \"\$AGENT_AUTOCOMPACT\""
   # AGENT_EFFORT (env file): low|medium|high|xhigh|max. Unset = Claude Code's default.
   [ -n "${AGENT_EFFORT:-}" ] && base_cmd="$base_cmd --effort \"\$AGENT_EFFORT\""
+  # AGENT_CLAUDE_SETTINGS (env file): settings JSON or file, merged over the user's own.
+  [ -n "${AGENT_CLAUDE_SETTINGS:-}" ] && base_cmd="$base_cmd --settings \"\$AGENT_CLAUDE_SETTINGS\""
 
   if [ -n "$sid" ]; then
     ( cd "$work_dir" && eval "$base_cmd --resume \"\$sid\"" >"$out_file" 2>/dev/null </dev/null )
