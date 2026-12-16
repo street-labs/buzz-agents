@@ -25,7 +25,7 @@ set -uo pipefail
 invoke_claude() {
   local out_file="$1" prompt="$2" model="$3" sid="$4" work_dir="$5" system_prompt="$6"
 
-  local base_cmd="claude -p \"\$prompt\" --model \"\$model\" --append-system-prompt \"\$system_prompt\" --permission-mode bypassPermissions --output-format json"
+  local base_cmd="claude -p \"\$prompt\" --model \"\$model\" --append-system-prompt \"\$system_prompt\" --permission-mode bypassPermissions --output-format stream-json --verbose"
 
   # Claude Code is the only harness of the four with a headless compaction control:
   # --autocompact <auto|tokens> (auto, or 100k-1M). Opt-in via AGENT_AUTOCOMPACT so the
@@ -37,11 +37,11 @@ invoke_claude() {
   # AGENT_CLAUDE_SETTINGS (env file): settings JSON or file, merged over the user's own.
   [ -n "${AGENT_CLAUDE_SETTINGS:-}" ] && base_cmd="$base_cmd --settings \"\$AGENT_CLAUDE_SETTINGS\""
 
-  if [ -n "$sid" ]; then
-    ( cd "$work_dir" && eval "$base_cmd --resume \"\$sid\"" >"$out_file" 2>/dev/null </dev/null )
-  else
-    ( cd "$work_dir" && eval "$base_cmd" >"$out_file" 2>/dev/null </dev/null )
-  fi
+  # stream-json, not json: when a background command ends after the answer, Claude runs
+  # another turn and json keeps only that last result. The stream has one result event per
+  # turn, and extract_harness_field reads them all.
+  [ -n "$sid" ] && base_cmd="$base_cmd --resume \"\$sid\""
+  ( cd "$work_dir" && eval "$base_cmd" >"$out_file" 2>/dev/null </dev/null )
 }
 
 # Pi adapter
@@ -334,11 +334,25 @@ extract_harness_field() {
 
   case "$harness" in
     claude)
-      # Claude Code: {"result": "...", "session_id": "..."}
-      if [ "$field" = "result" ]; then
-        python3 -c "import sys, json; print(json.load(open('$json_file')).get('result', ''))" 2>/dev/null
-      elif [ "$field" = "session_id" ]; then
-        python3 -c "import sys, json; print(json.load(open('$json_file')).get('session_id', ''))" 2>/dev/null
+      # Claude Code: one {"type": "result", "result": "...", "session_id": "..."} per line.
+      # More than one when a background command finished after the answer: post them all,
+      # or the thread gets "that was just the test finishing" instead of the answer.
+      if [ "$field" = "result" ] || [ "$field" = "session_id" ]; then
+        python3 - "$json_file" "$field" 2>/dev/null <<'PY'
+import json, re, sys
+runs = []
+for line in open(sys.argv[1], errors="replace"):
+    try: ev = json.loads(line)
+    except ValueError: continue
+    if isinstance(ev, dict) and ev.get("type", "result") == "result": runs.append(ev)
+if sys.argv[2] == "session_id":
+    print(runs[-1].get("session_id") or "" if runs else "")
+    sys.exit()
+texts = [(r.get("result") or "").strip() for r in runs]
+# An earlier "wait" was for the command that has since finished.
+texts[:-1] = [re.sub(r"(?im)^\s*\[\[WATCHER:\s*wait\b.*\]\]\s*$", "", t).strip() for t in texts[:-1]]
+print("\n\n".join(dict.fromkeys(t for t in texts if t)))
+PY
       elif [ "$field" = "cost" ]; then
         # Claude Code doesn't expose cost data via JSON output
         echo "0.0:0"

@@ -1932,8 +1932,9 @@ print(max(ts))" 2>/dev/null || echo 0)"
   # disable). Killed when the turn ends so the final reply posts exactly once
   # via the normal closing path below.
   mirror_pid=""
-  if [ "${PROGRESS_MIRROR:-1}" = "1" ]; then
-    mirror_root="$root_id"; [ -z "$mirror_root" ] && mirror_root="$msg_id"
+  # Not for claude: its stream is read only for the results.
+  mirror_root="$root_id"; [ -z "$mirror_root" ] && mirror_root="$msg_id"
+  if [ "${PROGRESS_MIRROR:-1}" = "1" ] && [ "$turn_harness" != "claude" ]; then
     mirror_progress "$out_file" "$channel_id" "$mirror_root" &
     mirror_pid=$!
   fi
@@ -2032,7 +2033,7 @@ PY
       invoke_harness "$turn_harness" "$out_file" "$(printf '%s\n\n---\n\n%s' "$bridge" "$prompt")" "$harness_model" "" "$work_dir" "$SYSTEM_PROMPT" &
       fallback_pid=$!
       # The primary's mirror is dead and watched the old out_file; give the retry its own.
-      if [ -n "$mirror_pid" ]; then
+      if [ "${PROGRESS_MIRROR:-1}" = "1" ] && [ "$turn_harness" != "claude" ]; then
         mirror_progress "$out_file" "$channel_id" "$mirror_root" &
         mirror_pid=$!
       fi
