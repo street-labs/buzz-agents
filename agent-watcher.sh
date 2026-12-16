@@ -1574,6 +1574,36 @@ PYEV
   done
 }
 
+# Rewrite the mentions a rejected send names, and print the new body. The CLI's own
+# suggestion wins ("'@sam' would not show as a tag; write @Sam"); a name listed in
+# OWNER_ALIASES (say, the owner's GitHub login) becomes @$OWNER_NAME; anything else goes in
+# backticks, which the CLI does not read as a mention. Code in the body is left alone.
+fix_rejected_mentions() {  # $1=body $2=CLI output
+  OWNER_NAME="${OWNER_NAME:-}" OWNER_ALIASES="${OWNER_ALIASES:-}" python3 - "$1" "$2" <<'PY'
+import os, re, sys
+body, err = sys.argv[1:3]
+owner = os.environ["OWNER_NAME"]
+aliases = {"@" + a.lower() for a in os.environ["OWNER_ALIASES"].split()} if owner else set()
+for m in re.finditer(r"""'(@[^']+)'(?: would not show as a tag; write ((?:@|nostr:)[^;"]+))?""", err):
+    token, new = m.group(1), m.group(2)
+    if not new:
+        new = "@" + owner if token.lower() in aliases else "`" + token + "`"
+    pat = re.compile(r"```.*?```|`[^`\n]*`|(?<!\w)" + re.escape(token) + r"(?!\w)", re.S)
+    fixed = pat.sub(lambda t: t.group(0) if t.group(0)[0] == "`" else new, body)
+    # Refused, yet only found inside what looks like code: drop the @ outright.
+    body = fixed if fixed != body else body.replace(token, token[1:])
+print(body, end="")
+PY
+}
+
+# A reply that could not be sent must not look like silence: say so in the thread.
+post_failure_notice() {  # $1=channel $2=reply_target $3=CLI output $4=saved reply
+  local why; why="$(printf '%s' "$3" | tr '\n' ' ' | tr -d '@`' | cut -c1-300)"
+  "$BUZZ" messages send --channel "$1" --reply-to "$2" --mention "$OWNER" \
+    --content "Reply not posted (watcher): $AGENT_NAME finished this turn, but its reply could not be sent. It is saved at $4. Error: $why" >/dev/null 2>&1 \
+    || { echo "[$AGENT_NAME worker-$$] failure notice did not post either"; return 1; }
+}
+
 # create_worktree failed: say so in the thread and skip the turn. No fallback.
 worktree_failed() {  # channel root msg
   echo "[$AGENT_NAME worker-$$] no worktree for $2, skipping turn (no fallback to $AGENT_REPO)" >&2
@@ -2220,35 +2250,19 @@ except Exception:
   send_out="$("$BUZZ" messages send --channel "$channel_id" --reply-to "$reply_target" --content "$reply" ${mention_flags[@]+"${mention_flags[@]}"} 2>&1)"
   send_rc=$?
 
-  # The relay treats any bare @word in the body as a mention and rejects the whole
-  # message if it does not resolve to a channel member. An agent writing ABOUT
-  # mentions ("use @-mention", "@mentions are parsed") therefore loses its entire
-  # reply, and a p-tag to a non-member fails the same way. Both are recoverable:
-  # neutralize the offending token with a zero-width space (visually identical,
-  # no longer parsed as a mention), drop unresolvable --mention flags, and resend.
-  # The relay names one bad token per rejection and a reply can carry several, so
-  # loop until it sends or a rejection names nothing new to fix. Silently
-  # discarding a finished reply is the worst available outcome.
+  # The CLI refuses the whole message when an @word would not show as a tag, or a
+  # --mention is not a channel member. An agent writing ABOUT mentions, or tagging the
+  # owner by the wrong name, would lose its entire reply. Fix what the rejection names,
+  # drop the --mention flags and resend, until it sends or there is nothing new to fix.
   retry_reply="$reply"; dropped_flags=0; tries=0
   while [ "$send_rc" -ne 0 ] && [ "$tries" -lt "${MENTION_RETRY_MAX:-8}" ] \
-      && printf '%s' "$send_out" | grep -q "does not match a current channel member\|are not channel members"; do
+      && printf '%s' "$send_out" | grep -q "channel member\|would not show as"; do
     tries=$((tries + 1))
-    bad_token="$(printf '%s' "$send_out" | sed -n "s/.*mention .\(@[^']*\). does not match.*/\1/p" | head -1)"
-    if [ -n "$bad_token" ] && [[ "$retry_reply" == *"$bad_token"* ]]; then
-      fixed="$(printf '%s' "$retry_reply" | python3 -c '
-import sys
-token = sys.argv[1]
-body = sys.stdin.read()
-# U+200B after the @ keeps the text readable but stops mention parsing.
-print(body.replace(token, "@\u200b" + token[1:]), end="")
-' "$bad_token" 2>/dev/null)"
-      [ -n "$fixed" ] && [ "$fixed" != "$retry_reply" ] || break
-      retry_reply="$fixed"
-    elif [ "$dropped_flags" = 1 ]; then
-      break  # nothing new to neutralize: give up and save the reply
-    fi
-    dropped_flags=1
-    echo "[$AGENT_NAME worker-$$] send rejected on mention ${bad_token:-<non-member p-tag>}, retrying without it"
+    fixed="$(fix_rejected_mentions "$retry_reply" "$send_out")"
+    [ -n "$fixed" ] || fixed="$retry_reply"
+    [ "$fixed" = "$retry_reply" ] && [ "$dropped_flags" = 1 ] && break
+    retry_reply="$fixed"; dropped_flags=1
+    echo "[$AGENT_NAME worker-$$] send rejected on a mention, retrying: $(printf '%s' "$send_out" | tr '\n' ' ' | cut -c1-200)"
     send_out="$("$BUZZ" messages send --channel "$channel_id" --reply-to "$reply_target" --content "$retry_reply" 2>&1)"
     send_rc=$?
   done
@@ -2334,6 +2348,8 @@ print(body.replace(token, "@\u200b" + token[1:]), end="")
     printf '%s' "$reply" > "$STATE/failed-posts/$msg_id.txt"
     echo "[$AGENT_NAME worker-$$] post failed for $msg_id (rc=$send_rc, ${#reply} chars): $(printf '%s' "$send_out" | tr '\n' ' ' | cut -c1-400)"
     echo "[$AGENT_NAME worker-$$] reply saved to $STATE/failed-posts/$msg_id.txt"
+    post_failure_notice "$channel_id" "$reply_target" "$send_out" "$STATE/failed-posts/$msg_id.txt" \
+      && stall_delete "$root_id"  # already flagged: a stall alert on top would be wrong
   fi
 
   # Remove worker pid file + release the per-thread lock
