@@ -436,9 +436,10 @@ for m in msgs:
         continue
     # Never our own message. We are usually in our own peers file, so a reply
     # that quotes "@name" would otherwise re-summon us once per reply. The one
-    # exception is agent-job.sh reporting a job outcome under our key: that post is
+    # exception is a job post under our key (agent-job.sh outcome, wedged-job alert): it is
     # written by the script, not a model reply, and it is what wakes us.
-    job_post = c.startswith("@" + name + " job \"") and ("finished rc=" in c or "stopped without a verdict" in c)
+    job_post = c.startswith("@" + name + " job \"") and any(
+        s in c for s in ("finished rc=", "stopped without a verdict", "may be wedged"))
     if me and pub == me and not job_post:
         continue
     ptags =[t[1] for t in m.get("tags", []) if len(t) >= 2 and t[0] == "p"]
@@ -1359,19 +1360,40 @@ stall_is_open_ended() {  # $1 = reply text
   printf '%s' "$last" | grep -qiE "(${STALL_ENDWORDS})[.!,:]?[[:space:]]*$"
 }
 
-# True while a background agent-job (agent-job.sh) is still running for this thread:
-# job file present, no rc yet, pid alive. A dead-pid job is not live - --check will
-# report it as killed, and the thread should get a resume, not silence.
-job_live_for_thread() {  # $1=root
+# Print the job files of background agent-jobs (agent-job.sh) still running for this
+# thread: job file present, no rc yet, pid alive. A dead-pid job is not live - --check
+# will report it as killed, and the thread should get a resume, not silence.
+live_jobs() {  # $1=root
   local jf pid
   for jf in "$JOBS"/*.job; do
     [ -f "$jf" ] || continue
     grep -qF "thread=$1" "$jf" 2>/dev/null || continue
     [ -f "${jf%.job}.rc" ] && continue
     pid="$(sed -n 's/^pid=//p' "$jf" | tail -1)"
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && printf '%s\n' "$jf"
   done
-  return 1
+}
+job_live_for_thread() { [ -n "$(live_jobs "$1")" ]; }  # $1=root
+
+# True when a live job on this thread is queued behind a lock, or any of its output has
+# grown since the last call. A job's script often redirects the build to a file of its
+# own and leaves the job log empty, so this also reads whatever files the job's process
+# group holds open as stdout/stderr (the job leads its own group, so pgid = pid).
+# ponytail: output piped into something like `tail` is invisible here; such a job still
+# alerts after MAX_STALL_DEFERS quiet checks.
+job_progressing() {  # $1=root
+  local jf f sizes="" queued=1 old state="$WORKERS/root-$1.joblogs"
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    sizes="$sizes$f $(wc -c < "$f");"
+    tail -1 "$f" | grep -qE "${JOB_QUEUED_RE:-waiting for a seat|waiting on .* lock}" && queued=0
+  done < <(live_jobs "$1" | while IFS= read -r jf; do
+      sed -n 's/^log=//p' "$jf"
+      lsof -w -a -g "$(sed -n 's/^pid=//p' "$jf" | tail -1)" -d 1,2 -Fn 2>/dev/null | sed -n 's/^n\//\//p'
+    done | sort -u)
+  old="$(cat "$state" 2>/dev/null)"
+  printf '%s' "$sizes" > "$state"
+  [ "$sizes" != "$old" ] || return "$queued"
 }
 
 stall_delete() {  # $1 = root_id
@@ -1427,7 +1449,7 @@ stall_watch_record() {  # $1=root $2=channel $3=reply $4=declared_wait_secs
 # same harness session picks the thread back up (proven by the 2026-10-15 hand-written
 # resumes for cafe-app and ledger).
 stall_check() {
-  local now root cid deadline attempts b64 reply excerpt mid
+  local now root cid deadline attempts b64 reply excerpt mid label
   now="$(date +%s)"
   while IFS=$'\t' read -r root cid deadline attempts b64; do
     [ -n "$root" ] || continue
@@ -1443,12 +1465,16 @@ stall_check() {
       # deadline forever and the MAX_STALL_RESUMES escalation would never fire.
       dfile="$WORKERS/root-$root.defers"
       defers=$(($(cat "$dfile" 2>/dev/null || echo 0) + 1))
+      job_progressing "$root" && defers=0  # queued or still writing: not wedged
       echo "$defers" > "$dfile"
       if [ "$defers" -ge "${MAX_STALL_DEFERS:-4}" ]; then
         echo "[$AGENT_NAME] stall escalate $root: job live across $defers deferrals"
-        "$BUZZ" messages send --channel "$cid" --reply-to "$root" --mention "$OWNER" --content "Stall alert (watcher): a background agent-job on this thread has been live across $defers stall-check deferrals. It may be wedged - check the job or kill it." >/dev/null 2>&1 \
+        # Starts with "@name job" so our own filter lets it through: the agent that
+        # started the job has to wake up and check it, not just the owner.
+        label="$(live_jobs "$root" | head -1 | xargs -I{} sed -n 's/^label=//p' {})"
+        "$BUZZ" messages send --channel "$cid" --reply-to "$root" --mention "$OWNER" --mention "$BOT_PUB" --content "@$AGENT_NAME job \"$label\" may be wedged: still running, but no new output across $defers checks. Read its log, then kill it or say why it should keep going." >/dev/null 2>&1 \
           || echo "[$AGENT_NAME] stall escalation post failed for $root"
-        rm -f "$dfile"
+        rm -f "$dfile" "$WORKERS/root-$root.joblogs"
         stall_delete "$root"
         continue
       fi
@@ -1462,7 +1488,7 @@ stall_check() {
       echo "[$AGENT_NAME] stall check: job live on $root - resume deferred ($defers)"
       continue
     fi
-    rm -f "$WORKERS/root-$root.defers"
+    rm -f "$WORKERS/root-$root.defers" "$WORKERS/root-$root.joblogs"
     attempts=$((attempts + 1))
     reply="$(printf '%s' "$b64" | base64 -d 2>/dev/null)"
     excerpt="$(printf '%s' "$reply" | tail -c 300 | tr '\n' ' ')"

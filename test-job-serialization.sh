@@ -65,7 +65,7 @@ elapsed=$(( $(date +%s) - t0 ))
 [ "$elapsed" -le 3 ] || fail "stale lock not stolen (waited ${elapsed}s)"
 
 # --- 2. stall resume deferred while a job is live -------------------------
-job_live_for_thread_src="$(sed -n '/^job_live_for_thread()/,/^}/p' "$DIR/agent-watcher.sh")"
+job_live_for_thread_src="$(sed -n '/^live_jobs()/,/^}/p; /^job_live_for_thread()/p' "$DIR/agent-watcher.sh")"
 [ -n "$job_live_for_thread_src" ] || { echo "FAIL: job_live_for_thread not found in agent-watcher.sh"; FAILS=$((FAILS+1)); }
 eval "$job_live_for_thread_src"
 

@@ -153,12 +153,13 @@ lock=""
 [ -n "$tool" ] && top="$(git rev-parse --show-toplevel 2>/dev/null)" \
   && lock="$jobsdir/repo-$(if command -v md5 >/dev/null 2>&1; then printf %s "$top" | md5 -q; else printf %s "$top" | md5sum | cut -d" " -f1; fi)-tool-${tool//[^A-Za-z0-9._-]/}.lock"
 if [ -n "$lock" ]; then
+  echo "agent-job: waiting for a seat, another $tool job is running in this repo" > "$log"
   while ! mkdir "$lock" 2>/dev/null; do
     p="$(sed -n "s/^pid=//p" "$lock/pid" 2>/dev/null)"
     if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then rm -rf "$lock"; continue; fi
     sleep 10
   done
-  echo "pid=$$" > "$lock/pid"
+  echo "pid=$$" > "$lock/pid"; : > "$log"
   trap "rm -rf \"\$lock\"" EXIT
 fi
 "$@" >"$log" 2>&1; printf "%s" "$?" > "$rcf"'
