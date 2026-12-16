@@ -441,6 +441,8 @@ class ClaudeOwner(Owner):
             cmd += ["--autocompact", os.environ["AGENT_AUTOCOMPACT"]]
         if os.environ.get("AGENT_EFFORT"):
             cmd += ["--effort", os.environ["AGENT_EFFORT"]]
+        if os.environ.get("AGENT_CLAUDE_SETTINGS"):
+            cmd += ["--settings", os.environ["AGENT_CLAUDE_SETTINGS"]]
         if self.session_id:
             cmd += ["--resume", self.session_id]
         return cmd
