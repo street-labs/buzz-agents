@@ -817,19 +817,18 @@ primary_is_limited() {
 }
 
 # The fallback harness cannot resume the primary's session, so carry the conversation over
-# by hand. Claude Code writes every turn to ~/.claude/projects/<path-slug>/<sid>.jsonl;
+# by hand. Claude Code writes every turn to ~/.claude/projects/<path-slug>/<sid>.jsonl.
+# Find it by session id alone: a thread that moved to another worktree slot keeps its
+# session, but the transcript stays under the slug of the slot it started in;
 # the last handful of exchanges is ~1k tokens, small enough to prepend directly. This is
 # mechanical on purpose - you cannot ask the limited harness to summarise itself.
-bridge_from_transcript() {  # $1=session_id $2=work_dir
+bridge_from_transcript() {  # $1=session_id
+  [ -n "$1" ] || return 0
   python3 -c '
-import sys, json, pathlib, re
-sid, wd = sys.argv[1], sys.argv[2]
-# Claude Code slugs the path by replacing every non-alphanumeric run with a dash, so
-# /Users/luke.street/... becomes -Users-luke-street-... . Replacing only "/" silently
-# misses the directory and the bridge comes back empty.
-slug = re.sub(r"[^A-Za-z0-9]", "-", wd)
-f = pathlib.Path.home() / ".claude" / "projects" / slug / f"{sid}.jsonl"
-if not f.exists(): sys.exit(0)
+import sys, json, pathlib
+sid = sys.argv[1]
+f = next((pathlib.Path.home() / ".claude" / "projects").glob(f"*/{sid}.jsonl"), None)
+if f is None: sys.exit(0)
 rows = []
 for line in f.open():
     try: d = json.loads(line)
@@ -844,7 +843,7 @@ if not rows: sys.exit(0)
 print("Carried over from the previous session (the primary harness hit its usage limit):\n")
 for role, text in rows[-20:]:
     print(f"{role}: {text[:1500]}\n")
-' "$1" "$2" 2>/dev/null
+' "$1" 2>/dev/null
 }
 
 # Harness-agnostic compaction. Only pi exposes a native compact call; claude, codex and
@@ -1938,6 +1937,14 @@ print(json.dumps({"id": sys.argv[1], "content": sys.stdin.read(), "pubkey": sys.
     echo "[$AGENT_NAME worker-$$] seeded fresh session from carry-over for $root_id"
   fi
 
+  # Already limited when this turn started: the fallback runs without the primary's
+  # session, so carry the conversation over here too, as the mid-turn switch does.
+  if [ "$on_fallback" = 1 ] && [ -n "$sid" ]; then
+    bridge="$(bridge_from_transcript "$sid")"
+    [ -n "$bridge" ] && prompt="$(printf '%s\n\n---\n\n%s' "$bridge" "$prompt")"
+    echo "[$AGENT_NAME worker-$$] on $turn_harness while limited, bridge $(printf '%s' "$bridge" | wc -c | tr -d ' ') chars"
+  fi
+
   # Record the timestamp of the message we're answering, so the next resume only pulls
   # messages newer than this (older history is already in the session).
   # The newest message in the fetched thread wins: it was in this prompt too.
@@ -2054,7 +2061,7 @@ PY
     if [ -n "${AGENT_FALLBACK_HARNESS:-}" ] && [ "$turn_harness" = "$AGENT_HARNESS" ]; then
       turn_harness="$AGENT_FALLBACK_HARNESS"; turn_model="${AGENT_FALLBACK_MODEL:-$AGENT_MODEL}"
       harness_model="$(map_model_name "$turn_harness" "$turn_model")"
-      bridge="$(bridge_from_transcript "$sid" "$work_dir")"
+      bridge="$(bridge_from_transcript "$sid")"
       out_file="$(mktemp)"
       echo "[$AGENT_NAME worker-$$] retrying on $turn_harness ($harness_model), bridge $(printf '%s' "$bridge" | wc -c | tr -d ' ') chars"
       invoke_harness "$turn_harness" "$out_file" "$(printf '%s\n\n---\n\n%s' "$bridge" "$prompt")" "$harness_model" "" "$work_dir" "$SYSTEM_PROMPT" &
@@ -2172,11 +2179,10 @@ PY
   # builder" post into the thread.
   [ "$reply" = "null" ] && reply=""
   # A ping that says "no need to reply here" (pr-watcher's CI and conflict relays)
-  # wants the work, not an answer: drop the reply and end the turn silently.
-  if [ "$quiet_ping" = 1 ] && [ "$watcher_action" != "mute" ]; then
-    [ -n "$reply" ] && echo "[$AGENT_NAME worker-$$] dropped reply to no-reply ping $msg_id"
-    reply=""; directly=0
-  fi
+  # wants the work, not an answer, so an empty reply ends the turn silently with no
+  # re-prompt. A reply the agent did write still posts: it is news (pushed untested,
+  # a declared wait that arms the stall watch), and dropping it hid exactly that.
+  [ "$quiet_ping" = 1 ] && [ -z "$reply" ] && directly=0
   if [ -z "$reply" ] && [ "${REPLY_GUARD:-1}" = "1" ] && [ "$watcher_action" != "mute" ] && [ "$directly" = "1" ]; then
     echo "[$AGENT_NAME worker-$$] empty reply on $msg_id - re-prompting once (reply guard)"
     local retry_out retry_sid eff_sid
