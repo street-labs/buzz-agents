@@ -35,8 +35,9 @@ check "tagged, silent -> guard fires, acks without placeholder" 1 ""     ""     
 check "tagged, bare mute -> no guard"     1 ""     "mute" 0 ""
 check "untagged, answered -> untouched"   0 "hi"   ""     0 "hi"
 check "tagged, answered -> untouched"     1 "hi"   ""     0 "hi"
-# "no need to reply here" pings (pr-watcher CI/conflict) end the turn silently.
-check "no-reply ping, answered -> dropped" 1 "hi"   ""     0 ""   1
+# "no need to reply here" pings (pr-watcher CI/conflict): silence is fine, but a reply
+# the agent wrote is news and posts.
+check "no-reply ping, answered -> posted" 1 "hi"   ""     0 "hi" 1
 check "no-reply ping, silent -> no guard"  1 ""     ""     0 ""   1
 rm -f "$marker"
 [ "$fail" -eq 0 ] && echo "ok"
