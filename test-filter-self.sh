@@ -14,7 +14,8 @@ ME=aaaa; PEER=bbbb; OWNER=ffff
 msgs='[{"id":"m1","pubkey":"aaaa","content":"I will pick up the next @builder start message","tags":[]},
        {"id":"m2","pubkey":"bbbb","content":"@builder start SR-1","tags":[]},
        {"id":"j1","pubkey":"aaaa","content":"@builder job \"alpha build\" finished rc=0. Log: /x","tags":[]},
-       {"id":"j2","pubkey":"aaaa","content":"@builder job \"alpha build\" stopped without a verdict - its shell died. Log: /x","tags":[]}]'
+       {"id":"j2","pubkey":"aaaa","content":"@builder job \"alpha build\" stopped without a verdict - its shell died. Log: /x","tags":[]},
+       {"id":"j3","pubkey":"aaaa","content":"@builder job \"alpha build\" may be wedged: still running","tags":[]}]'
 out="$(printf '%s' "$msgs" | python3 -c "$FILTER" "$T/seen" "$OWNER" builder "$T/threads" "$T/peers" "$ME" 0 "$T/assist" "" | cut -f1)"
 fail=0
 printf '%s\n' "$out" | grep -qx m1 && { echo "FAIL: own message summoned the agent"; fail=1; }
@@ -22,6 +23,7 @@ printf '%s\n' "$out" | grep -qx m2 || { echo "FAIL: peer @summon was dropped"; f
 # agent-job.sh posts a job's outcome with the agent's own key; that post must wake it.
 printf '%s\n' "$out" | grep -qx j1 || { echo "FAIL: own job-finished post was dropped"; fail=1; }
 printf '%s\n' "$out" | grep -qx j2 || { echo "FAIL: own job-killed post was dropped"; fail=1; }
+printf '%s\n' "$out" | grep -qx j3 || { echo "FAIL: own wedged-job alert was dropped"; fail=1; }
 # "@builder" is a generic alias, but not when the p-tag says the message is for a peer:
 # every other agent used to take it as a direct summon, wake, and answer "that's for builder".
 msgs='[{"id":"p1","pubkey":"ffff","content":"@builder how are these recorded","tags":[["p","bbbb"]]},

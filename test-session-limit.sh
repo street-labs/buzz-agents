@@ -61,6 +61,14 @@ check_reset "weekly limit" \
   "You've hit your weekly limit · resets 9:00am (Asia/Tokyo)" \
   "Asia/Tokyo" "09:00"
 
+# On the hour Claude leaves the minutes out.
+check_reset "no minutes" \
+  "You've hit your session limit · resets 4pm (Europe/London)" \
+  "Europe/London" "16:00"
+check_reset "no minutes, midnight" \
+  "You've hit your session limit · resets 12am (Asia/Tokyo)" \
+  "Asia/Tokyo" "00:00"
+
 # Midnight and noon are where a 12-hour clock is easiest to get wrong.
 check_reset "12am rolls to 00:xx" \
   "You've hit your 5-hour limit · resets 12:30am (Asia/Tokyo)" \

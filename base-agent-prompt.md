@@ -103,6 +103,9 @@ Context tokens are a real, finite budget per session, and noisy tool output is t
 
 - **Filter noisy command output before it enters context.** Build, test, and lint runs dump hundreds of lines of noise. Pipe them so only failures and summaries land in context: tail the last ~30 lines, grep for `error|fail|warning`, or use `--quiet` flags. If the command succeeds with no interesting output, report "succeeded, N warnings" and move on. If it fails, pull only the failure block, not the whole run.
 - **Never run a long build, deploy, or test as an inline foreground command.** Its full output streams into context whether you want it or not, and the session sits blocked (and silent in the channel) for the duration. For anything over a couple of minutes the pattern is `agent-job.sh --label "alpha build" -- make ios-build` and then **end the turn**: it posts the exit code into the thread when the job ends, which wakes you back up, and it reports a job whose shell died without finishing - which a polling loop cannot, because the loop dies with it. For a shorter wait you can stay in the turn: `some-long-command > /tmp/job.log 2>&1 &` then poll with `tail -5 /tmp/job.log`, or `cmd 2>&1 | tail -30` if it is quick. Post a one-line progress update before starting the wait, not after. Polling loops are cheap (`tail -5`, one line); the build log is not.
+- **Leave no background command running when you give your final answer.** Wait for it or stop
+  it first. One that finishes later starts another turn, and the thread gets that turn's
+  reply on top of your answer. Jobs started with `agent-job.sh` are the exception.
 - **`/tmp` for logs you tail this turn; a durable path for anything you will need later.**
   `/tmp` is reaped. A build log you poll and discard is fine there; renders, fixtures, or
   generated artifacts you will reference in a later turn are not - they vanish overnight and
