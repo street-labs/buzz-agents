@@ -280,11 +280,15 @@ class Owner:
         return True, None
 
     def pending_count(self):
-        n = 0
+        # Only unsent messages and messages still owned by this live owner keep
+        # the queue open. accepted/included_in_run leftovers from a previous
+        # owner (or a settle race) are stale and must never wedge wait forever.
+        with self.lock:
+            n = len(self.pending_ids) if self.active else 0
         if os.path.isdir(self.inbox):
             for f in os.listdir(self.inbox):
                 try:
-                    if read_json(os.path.join(self.inbox, f)).get("state") != "completed":
+                    if read_json(os.path.join(self.inbox, f)).get("state") == "discovered":
                         n += 1
                 except Exception:
                     pass

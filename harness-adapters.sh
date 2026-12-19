@@ -48,7 +48,7 @@ invoke_claude() {
 # Model format: provider/model (e.g., ppq/claude-sonnet-4.6, ppq/claude-opus-4.8)
 # Session management: pi uses conversation files in ~/.pi/conversations/<id>.json
 invoke_pi() {
-  local out_file="$1" prompt="$2" model="$3" sid="$4" work_dir="$5" system_prompt="$6"
+  local out_file="$1" prompt="$2" model="$3" sid="$4" work_dir="$5" system_prompt="$6" session_dir="${7:-}"
 
   # Pi's --model takes provider/model format (e.g., ppq/claude-sonnet-4.6)
   # System prompt is appended via --system-append
@@ -64,10 +64,12 @@ invoke_pi() {
 
   local base_cmd="${key_export}pi -p \"\$prompt\" --model \"\$model\" --append-system-prompt \"\$system_prompt\" --mode json"
 
+  local sd_flag=""
+  [ -n "$session_dir" ] && sd_flag="--session-dir \"$session_dir\""
   if [ -n "$sid" ]; then
-    ( cd "$work_dir" && eval "$base_cmd --session \"\$sid\"" >"$out_file" 2>&1 </dev/null )
+    ( cd "$work_dir" && eval "$base_cmd $sd_flag --session \"\$sid\"" >"$out_file" 2>&1 </dev/null )
   else
-    ( cd "$work_dir" && eval "$base_cmd" >"$out_file" 2>&1 </dev/null )
+    ( cd "$work_dir" && eval "$base_cmd $sd_flag" >"$out_file" 2>&1 </dev/null )
   fi
 }
 
@@ -287,14 +289,14 @@ invoke_cursor() {
 # Main dispatch: invoke the right harness adapter
 # $1=harness name, $2=out_file, $3=prompt, $4=model, $5=sid, $6=work_dir, $7=system_prompt
 invoke_harness() {
-  local harness="$1" out_file="$2" prompt="$3" model="$4" sid="$5" work_dir="$6" system_prompt="$7"
+  local harness="$1" out_file="$2" prompt="$3" model="$4" sid="$5" work_dir="$6" system_prompt="$7" session_dir="${8:-}"
 
   case "$harness" in
     claude)
       invoke_claude "$out_file" "$prompt" "$model" "$sid" "$work_dir" "$system_prompt"
       ;;
     pi)
-      invoke_pi "$out_file" "$prompt" "$model" "$sid" "$work_dir" "$system_prompt"
+      invoke_pi "$out_file" "$prompt" "$model" "$sid" "$work_dir" "$system_prompt" "$session_dir"
       ;;
     omp)
       invoke_omp "$out_file" "$prompt" "$model" "$sid" "$work_dir" "$system_prompt"
