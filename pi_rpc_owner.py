@@ -55,6 +55,12 @@ MAX_OWNERS = int(os.environ.get("PI_RPC_MAX_OWNERS", "8"))
 PI_MAX_NOOPS = int(os.environ.get("PI_MAX_NOOPS", "3"))
 PI_MAX_TURNS = int(os.environ.get("PI_MAX_TURNS", "60"))
 PI_MAX_COST_USD = float(os.environ.get("PI_MAX_COST_USD", "2"))
+# Opt-in jev cycle detector (expensive-but-circular runs): PI_CYCLE_CHECK=1.
+PI_CYCLE_CHECK = os.environ.get("PI_CYCLE_CHECK") == "1"
+PI_CYCLE_MIN_TURNS = int(os.environ.get("PI_CYCLE_MIN_TURNS", "12"))
+PI_CYCLE_EVERY = int(os.environ.get("PI_CYCLE_EVERY", "5"))
+PI_CYCLE_P = float(os.environ.get("PI_CYCLE_P", "0.9"))
+PI_CYCLE_HITS = int(os.environ.get("PI_CYCLE_HITS", "2"))
 PI_RATES = {
     "moonshotai/kimi-k3.1-pro": (2.0, 10.0, 0.2),
     "anthropic/claude-opus-5.5": (4.22, 21.1, 0.211),
@@ -65,6 +71,7 @@ RUNTIME_ENV = (
     "PPQ_API_KEY", "PPQ_REEL_API_KEY", "PI_RPC_PROVIDER", "PI_RPC_MODEL",
     "PI_RPC_IDLE_EXPIRE", "PI_RPC_MAX_OWNERS", "PI_MAX_NOOPS", "PI_MAX_TURNS",
     "PI_MAX_COST_USD", "AGENT_AUTOCOMPACT", "AGENT_EFFORT",
+    "PI_CYCLE_CHECK", "PI_CYCLE_MIN_TURNS", "PI_CYCLE_EVERY", "PI_CYCLE_P", "PI_CYCLE_HITS",
 )
 
 
@@ -114,6 +121,8 @@ class Owner:
         self.last_activity = time.time()
         self.pending_ids = []        # msg ids in the current run
         self.run_id = None
+        self.turn_calls = []         # compact per-turn tool-call summaries (cycle check)
+        self.cycle_hits = 0
         self.responses = {}
         self.settled_runs = {}       # run_id -> record
         self.shutting_down = False
@@ -182,6 +191,8 @@ class Owner:
                 self.active = True
                 self.run_id = uuid.uuid4().hex[:12]
                 self.pending_ids = []
+                self.turn_calls = []
+                self.cycle_hits = 0
                 return True
         return False
 
@@ -389,6 +400,8 @@ class PiOwner(Owner):
                 self.texts, self.buf, self.usage, self.errors = [], [], [], []
                 self.run_turns = self.run_cost = self.noops = 0
                 self.cap_reason = None
+                self.turn_calls = []
+                self.cycle_hits = 0
                 self._live_reset()
         elif rtype == "message_update":
             evd = rec.get("assistantMessageEvent") or {}
@@ -423,6 +436,11 @@ class PiOwner(Owner):
             self.run_cost += (usage.get("input", 0) * ri + usage.get("output", 0) * ro
                               + usage.get("cacheRead", 0) * rc) / 1_000_000
             calls = [c for c in (msg.get("content") or []) if c.get("type") == "toolCall"]
+            for c in calls:
+                args = c.get("arguments") or {}
+                detail = args.get("command") or args.get("file_path") or args.get("pattern") \
+                    or args.get("url") or next(iter(args.values()), "")
+                self.turn_calls.append("%s: %s" % (c.get("name", "?"), str(detail)[:120].splitlines()[0] if str(detail)[:120].strip() else "(no args)"))
             empty = {"true", ":", "exit 0", "printf ''", 'echo -n ""', "echo -n ''"}
             if len(calls) == 1 and calls[0].get("name") == "bash" \
                     and calls[0].get("arguments", {}).get("command", "").strip() in empty:
@@ -436,6 +454,15 @@ class PiOwner(Owner):
                 reason = "%d model calls reached the live-steering run cap" % self.run_turns
             elif self.run_cost >= PI_MAX_COST_USD:
                 reason = "$%.2f reached the live-steering run cost cap" % self.run_cost
+            elif PI_CYCLE_CHECK and self.run_turns >= PI_CYCLE_MIN_TURNS \
+                    and self.run_turns % PI_CYCLE_EVERY == 0:
+                # Fail open: jev errors/timeouts never count as a cycle hit.
+                if self._cycle_check():
+                    self.cycle_hits += 1
+                else:
+                    self.cycle_hits = 0
+                if self.cycle_hits >= PI_CYCLE_HITS:
+                    reason = "cycle detector flagged this run as unproductive %dx" % self.cycle_hits
             if reason and not self.cap_reason:
                 self.cap_reason = reason
                 self.log.write("run guard: %s\n" % reason)
@@ -454,6 +481,30 @@ class PiOwner(Owner):
             if self.cap_reason:
                 text += "\n\nStopped by the live-steering guard: %s. Use /fresh or start a new thread before continuing." % self.cap_reason
             self.settle(bool(rec.get("aborted") or self.cap_reason), text, usage, self.pi_out(text, usage))
+
+    def _cycle_check(self):
+        # Ask the local decision model whether the recent tool history shows an
+        # unproductive cycle. Any failure returns False (fail open, never block).
+        summary = "\n".join(self.turn_calls[-12:])
+        if not summary.strip():
+            return False
+        try:
+            out = subprocess.run(
+                ["jev", "choice",
+                 "Is this software agent run cycling unproductively (repeating the same actions without making progress)?",
+                 "yes=cycling, should stop", "no=progressing", summary],
+                capture_output=True, text=True, timeout=20, check=False)
+            line = (out.stdout or "").strip().splitlines()[0] if out.stdout else ""
+            parts = line.split()
+            if out.returncode != 0 or len(parts) < 3 or not parts[2].startswith("p="):
+                self.log.write("cycle check: inconclusive rc=%s out=%r\n" % (out.returncode, line))
+                return False
+            hit = parts[1] == "yes" and float(parts[2][2:]) >= PI_CYCLE_P
+            self.log.write("cycle check: %s (p=%s)\n" % ("HIT" if hit else "no", parts[2][2:]))
+            return hit
+        except Exception as e:
+            self.log.write("cycle check failed (fail open): %s\n" % e)
+            return False
 
     def _fetch_sid(self):
         state = self.cmd({"type": "get_state"})
