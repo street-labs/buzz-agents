@@ -38,6 +38,7 @@ CLI:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import socket
@@ -51,6 +52,27 @@ DEFAULT_PROVIDER = os.environ.get("PI_RPC_PROVIDER", "ppq")
 DEFAULT_MODEL = os.environ.get("PI_RPC_MODEL")
 DEFAULT_IDLE_EXPIRE = int(os.environ.get("PI_RPC_IDLE_EXPIRE", "1800"))
 MAX_OWNERS = int(os.environ.get("PI_RPC_MAX_OWNERS", "8"))
+PI_MAX_NOOPS = int(os.environ.get("PI_MAX_NOOPS", "3"))
+PI_MAX_TURNS = int(os.environ.get("PI_MAX_TURNS", "60"))
+PI_MAX_COST_USD = float(os.environ.get("PI_MAX_COST_USD", "2"))
+PI_RATES = {
+    "moonshotai/kimi-k3.1-pro": (2.0, 10.0, 0.2),
+    "anthropic/claude-opus-5.5": (4.22, 21.1, 0.211),
+    "z-ai/glm-5.3-flash": (0.079125, 0.26375, 0.0079),
+    "z-ai/glm-5.4": (1.477, 4.642, 0.1477),
+}
+RUNTIME_ENV = (
+    "PPQ_API_KEY", "PPQ_REEL_API_KEY", "PI_RPC_PROVIDER", "PI_RPC_MODEL",
+    "PI_RPC_IDLE_EXPIRE", "PI_RPC_MAX_OWNERS", "PI_MAX_NOOPS", "PI_MAX_TURNS",
+    "PI_MAX_COST_USD", "AGENT_AUTOCOMPACT", "AGENT_EFFORT",
+)
+
+
+def runtime_fingerprint():
+    # A daemon inherits its environment once. Hash secrets so submitters can
+    # detect a stale key without persisting or transmitting the key itself.
+    values = {key: os.environ.get(key) for key in RUNTIME_ENV}
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
 def owner_dir(state_dir, agent, channel, root):
@@ -110,7 +132,8 @@ class Owner:
         threading.Thread(target=self._idler, daemon=True).start()
         write_json(os.path.join(odir, "owner.json"),
                    {"pid": self.proc.pid, "session_id": self.session_id, "harness": self.harness,
-                    "started": time.time(), "model": model})
+                    "started": time.time(), "model": model,
+                    "runtime_fingerprint": runtime_fingerprint()})
 
     # -- per-harness hooks -------------------------------------------------
     def command(self):
@@ -322,10 +345,9 @@ class PiOwner(Owner):
             return {"success": False, "error": err}
         return self.await_response(cid, timeout) or {"success": False, "error": "timeout"}
 
-    # Live mirror stream: completed assistant messages, one JSONL event per
-    # line, so the watcher can post intermediate progress while the run is
-    # still active. live-active exists only while a run is in flight and is
-    # the watcher's freshness gate: no mirroring after settle.
+    # Completed assistant messages stream here while a run is active. The
+    # watcher mirrors all but the latest into Buzz; the closing path posts the
+    # final message. The active flag prevents stale progress posting after settle.
     def live_path(self):
         return os.path.join(self.odir, "live.jsonl")
 
@@ -335,7 +357,8 @@ class PiOwner(Owner):
     def _live_reset(self):
         try:
             open(self.live_path(), "w").close()
-            open(self.live_flag(), "w").write(str(time.time()))
+            with open(self.live_flag(), "w") as f:
+                f.write(str(time.time()))
         except OSError:
             pass
 
@@ -346,8 +369,11 @@ class PiOwner(Owner):
             pass
 
     def handshake(self):
-        self.texts, self.buf, self.usage = [], [], []
+        self.texts, self.buf, self.usage, self.errors = [], [], [], []
+        self.run_turns = self.run_cost = self.noops = 0
+        self.cap_reason = None
         # Batch rapid owner follow-ups: all queued steering messages are
+
         # delivered together at the next steering boundary.
         self.cmd({"type": "set_steering_mode", "mode": "all"})
         state = self.cmd({"type": "get_state"})
@@ -360,7 +386,9 @@ class PiOwner(Owner):
             self.responses[rec["id"]] = rec
         elif rtype == "agent_start":
             if self.begin_run():
-                self.texts, self.buf, self.usage = [], [], []
+                self.texts, self.buf, self.usage, self.errors = [], [], [], []
+                self.run_turns = self.run_cost = self.noops = 0
+                self.cap_reason = None
                 self._live_reset()
         elif rtype == "message_update":
             evd = rec.get("assistantMessageEvent") or {}
@@ -380,24 +408,52 @@ class PiOwner(Owner):
                                 "content": [{"type": "text", "text": text}]}}) + "\n")
                     except OSError:
                         pass
+                if msg.get("errorMessage"):
+                    self.errors.append(msg["errorMessage"])
                 self.buf = []
         elif rtype == "turn_end":
-            # Real cost accounting: pi json-mode cost extraction reads
-            # turn_end usage; accumulate the same here per run.
+            # Enforce the same guards as one-shot Pi, across every message steered
+            # into this run. Abort from the read loop without waiting for a response.
             msg = rec.get("message") or {}
-            if msg.get("usage"):
-                self.usage.append({"model": msg.get("model", ""), "usage": msg["usage"]})
+            self.run_turns += 1
+            usage = msg.get("usage") or {}
+            if usage:
+                self.usage.append({"model": msg.get("model", ""), "usage": usage})
+            ri, ro, rc = PI_RATES.get(msg.get("model", ""), (0, 0, 0))
+            self.run_cost += (usage.get("input", 0) * ri + usage.get("output", 0) * ro
+                              + usage.get("cacheRead", 0) * rc) / 1_000_000
+            calls = [c for c in (msg.get("content") or []) if c.get("type") == "toolCall"]
+            empty = {"true", ":", "exit 0", "printf ''", 'echo -n ""', "echo -n ''"}
+            if len(calls) == 1 and calls[0].get("name") == "bash" \
+                    and calls[0].get("arguments", {}).get("command", "").strip() in empty:
+                self.noops += 1
+            else:
+                self.noops = 0
+            reason = None
+            if self.noops >= PI_MAX_NOOPS:
+                reason = "%d consecutive no-op tool calls" % self.noops
+            elif self.run_turns >= PI_MAX_TURNS:
+                reason = "%d model calls reached the live-steering run cap" % self.run_turns
+            elif self.run_cost >= PI_MAX_COST_USD:
+                reason = "$%.2f reached the live-steering run cost cap" % self.run_cost
+            if reason and not self.cap_reason:
+                self.cap_reason = reason
+                self.log.write("run guard: %s\n" % reason)
+                self.write({"type": "clear_queue"})
+                self.write({"type": "abort"})
         elif rtype == "agent_settled":
             # Wait for agent_settled, not agent_end: retries, compaction,
             # and steering can follow agent_end.
             if not self.session_id:
                 threading.Thread(target=self._fetch_sid, daemon=True).start()
-            # Steering yields several assistant messages per run; post only
-            # the final one. Buffered deltas cover an abort mid-message.
+            # Steering can produce progress messages before the final answer.
+            # Buffered deltas still cover an abort mid-message.
             self._live_end()
             text = self.texts[-1] if self.texts else "".join(self.buf)
             usage = list(self.usage)
-            self.settle(rec.get("aborted"), text, usage, self.pi_out(text, usage))
+            if self.cap_reason:
+                text += "\n\nStopped by the live-steering guard: %s. Use /fresh or start a new thread before continuing." % self.cap_reason
+            self.settle(bool(rec.get("aborted") or self.cap_reason), text, usage, self.pi_out(text, usage))
 
     def _fetch_sid(self):
         state = self.cmd({"type": "get_state"})
@@ -410,8 +466,11 @@ class PiOwner(Owner):
         if self.session_id:
             lines.append({"type": "session", "id": self.session_id})
         lines += [{"type": "turn_end", "message": u} for u in usage]
+        # Preserve provider errors for the watcher's 402 handling. Empty turns stay
+        # empty so its reply guard runs instead of posting a synthetic placeholder.
+        lines += [{"type": "error", "error": e} for e in getattr(self, "errors", [])]
         lines.append({"type": "message_end", "message": {
-            "role": "assistant", "content": [{"type": "text", "text": text or "(no reply produced)"}]}})
+            "role": "assistant", "content": [{"type": "text", "text": text}] if text else []}})
         return "".join(json.dumps(l) + "\n" for l in lines)
 
     def send(self, text, routing, running):
@@ -589,6 +648,8 @@ class Daemon:
         self.owners = {}   # odir -> Owner
         self.claimed = set()  # run ids already handed to a waiter
         self.lock = threading.Lock()
+        self.stopping = False
+        self.runtime_fingerprint = runtime_fingerprint()
         self.sock_path = os.path.join(state_dir, "rpc-owner.sock")
 
     def log(self, msg):
@@ -624,16 +685,17 @@ class Daemon:
 
     def get_owner(self, odir, req):
         harness = req.get("harness") or "pi"
+        model = req.get("model") or (DEFAULT_MODEL if harness == "pi" else None)
         cls = OWNERS.get(harness)
         if cls is None:
             raise RuntimeError("no live-steering backend for harness %r" % harness)
         with self.lock:
             owner = self.owners.get(odir)
             if owner and owner.proc.poll() is None:
-                if owner.harness == harness:
+                if owner.harness == harness and owner.model == model:
                     return owner, False
-                # The thread moved harness (fallback after a limit): the old
-                # process cannot resume the other harness's session.
+                # A harness or model change needs a new process. Reusing the old
+                # owner silently keeps billing the previous model after rollback.
                 owner.shutdown()
                 self.owners.pop(odir, None)
             self.reap_stale(odir)
@@ -641,7 +703,6 @@ class Daemon:
             os.makedirs(os.path.join(odir, "runs"), exist_ok=True)
             # Cap live processes per agent: reap LRU idle owners first.
             self.reap_lru()
-            model = req.get("model") or (DEFAULT_MODEL if harness == "pi" else None)
             owner = cls(self, odir, req.get("session_id"), req.get("work_dir"), model,
                         req.get("system_prompt"), open(os.path.join(odir, "log"), "a"))
             self.owners[odir] = owner
@@ -664,6 +725,14 @@ class Daemon:
     # -- request handlers ----------------------------------------------------
     def handle(self, req):
         action = req.get("action")
+        if action == "runtime":
+            return {"ok": True, "runtime_fingerprint": self.runtime_fingerprint}
+        if action == "shutdown":
+            for owner in list(self.owners.values()):
+                owner.shutdown()
+            self.owners.clear()
+            self.stopping = True
+            return {"ok": True}
         odir = owner_dir(self.state_dir, req["agent"], req["channel"], req["root"])
         if action == "submit":
             return self.h_submit(odir, req)
@@ -784,10 +853,21 @@ class Daemon:
             pass
         sock.bind(self.sock_path)
         sock.listen(32)
+        sock.settimeout(0.5)
         self.log("listening on %s" % self.sock_path)
-        while True:
-            conn, _ = sock.accept()
-            threading.Thread(target=self.conn_loop, args=(conn,), daemon=True).start()
+        try:
+            while not self.stopping:
+                try:
+                    conn, _ = sock.accept()
+                except socket.timeout:
+                    continue
+                threading.Thread(target=self.conn_loop, args=(conn,), daemon=True).start()
+        finally:
+            sock.close()
+            try:
+                os.remove(self.sock_path)
+            except OSError:
+                pass
 
     def conn_loop(self, conn):
         f = conn.makefile("rb")
@@ -813,16 +893,43 @@ class Daemon:
         conn.sendall((json.dumps(obj) + "\n").encode())
 
 
+def socket_request(sock, req):
+    sock.sendall((json.dumps(req) + "\n").encode())
+    with sock.makefile("rb") as f:
+        line = f.readline()
+    return json.loads(line) if line else {}
+
+
 def spawn_daemon(state_dir):
-    """Start the daemon detached if its socket is not serving."""
+    """Start a current-config daemon, recycling one with stale model/key env."""
     sock_path = os.path.join(state_dir, "rpc-owner.sock")
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         probe.connect(sock_path)
+        runtime = socket_request(probe, {"action": "runtime"})
         probe.close()
-        return  # already running
+        if runtime.get("runtime_fingerprint") == runtime_fingerprint():
+            return
+        if not runtime.get("ok"):
+            raise RuntimeError("existing RPC daemon predates runtime checks; restart it manually")
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.connect(sock_path)
+        socket_request(probe, {"action": "shutdown"})
+        probe.close()
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                probe.connect(sock_path)
+                probe.close()
+                time.sleep(0.1)
+            except OSError:
+                probe.close()
+                break
+        else:
+            raise RuntimeError("stale RPC daemon did not stop")
     except OSError:
-        pass
+        probe.close()
     subprocess.Popen(
         [sys.executable, os.path.abspath(__file__), "daemon", "--state-dir", state_dir],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -835,6 +942,7 @@ def spawn_daemon(state_dir):
             probe.close()
             return
         except OSError:
+            probe.close()
             time.sleep(0.1)
     sys.stderr.write("daemon failed to start\n")
     sys.exit(1)
