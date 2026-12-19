@@ -11,6 +11,9 @@ eval "$fn"
 AGENT_NAME=test
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+STATE="$tmp/state"
+mkdir -p "$STATE"
+export STATE
 out_file="$tmp/events.jsonl"
 log="$tmp/sends.log"
 # Stub BUZZ: record sends, one argv-set per line.
@@ -75,6 +78,14 @@ check "reply-to is thread root" "0" "$(grep -vc 'reply-to rootX' "$log" || true)
 # 3. Dedupe: repeated identical updates post once.
 rm -f "$log"; emit "$out_file" "building" "building" "building" "done, PR merged."
 check "dedupe repeated updates" "1" "$(run_mirror 2 0)"
+
+# 3b. Concurrent workers mirroring the same steered run post each update once.
+rm -f "$log"; rm -f "$STATE"/mirror-*
+emit "$out_file" "shared progress" "final answer."
+( PROGRESS_MIRROR_POLL=1 mirror_progress "$out_file" chan1 rootX >/dev/null 2>&1 ) & p1=$!
+( PROGRESS_MIRROR_POLL=1 mirror_progress "$out_file" chan1 rootX >/dev/null 2>&1 ) & p2=$!
+sleep 2; kill "$p1" "$p2" 2>/dev/null; wait "$p1" "$p2" 2>/dev/null || true
+check "concurrent mirrors post once" "1" "$(wc -l < "$log" | tr -d ' ')"
 
 # 4. Throttle: the first update goes out immediately, repeats inside the window
 #    are dropped, not queued (final reply never mirrored, so 1 post total).

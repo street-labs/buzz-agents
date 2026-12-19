@@ -1553,6 +1553,9 @@ mirror_progress() {  # $1=out_file $2=channel_id $3=reply_to_root [$4=active_fla
   local out_file="$1" cid="$2" root="$3" active_flag="${4:-}"
   local deadline=$(( $(date +%s) + ${MODEL_TIMEOUT:-600} + 300 ))
   local n_posted=0 last_hash="" last_post=0 total i text hash now
+  # Multiple workers can mirror the same thread's live.jsonl (steered messages).
+  # Keep the hash/timestamp in a shared flocked file so only one posts each update.
+  local state_file="${STATE:-${TMPDIR:-/tmp}}/mirror-${AGENT_NAME:-agent}-$root.state"
   while [ "$(date +%s)" -lt "$deadline" ]; do
     sleep "${PROGRESS_MIRROR_POLL:-5}"
     [ -f "$out_file" ] || continue
@@ -1592,6 +1595,13 @@ PYEV
       [ "$hash" = "$last_hash" ] && continue               # dedupe repeated updates
       now="$(date +%s)"
       [ "$((now - last_post))" -lt "${PROGRESS_MIRROR_MIN_SECS:-45}" ] && continue  # throttle: drop
+      ( flock 9
+        prev_hash=""; prev_ts=0
+        [ -f "$state_file" ] && read -r prev_hash prev_ts < "$state_file" || true
+        if [ "$hash" = "${prev_hash:-}" ] && [ "$((now - ${prev_ts:-0}))" -lt 300 ]; then exit 3; fi
+        printf '%s %s\n' "$hash" "$now" > "$state_file"
+      ) 9>"$state_file.lock"
+      [ $? -eq 3 ] && continue
       last_hash="$hash"; last_post="$now"
       text="$(printf '%s' "$text" | head -c 400)"
       "$BUZZ" messages send --channel "$cid" --reply-to "$root" --content "$text" >/dev/null 2>&1 \
@@ -1996,15 +2006,37 @@ print(max(ts))" 2>/dev/null || echo 0)"
         "$_live_dir/live-active" &
       rpc_mirror_pid=$!
     fi
+    rpc_submitted=0
     if python3 "$RPC_OWNER_SCRIPT" submit --state-dir "$RPC_STATE" --agent "$AGENT_NAME" \
          --channel "$channel_id" --root "$root_id" --msg-id "$msg_id" \
          --routing "$rpc_routing" --text "$prompt" --session-id "${turn_sid:-}" \
          --work-dir "$work_dir" --harness "$turn_harness" --model "$harness_model" \
          --system-prompt "$SYSTEM_PROMPT" \
-         --timeout "$MODEL_TIMEOUT" >"$rpc_out" 2>"$rpc_err" \
-       && python3 "$RPC_OWNER_SCRIPT" wait --state-dir "$RPC_STATE" \
-         --agent "$AGENT_NAME" --channel "$channel_id" --root "$root_id" \
-         --timeout "$MODEL_TIMEOUT" >"$rpc_run"; then
+         --timeout "$MODEL_TIMEOUT" >"$rpc_out" 2>"$rpc_err"; then
+      rpc_submitted=1
+      # A live owner is not bound by MODEL_TIMEOUT: a real build or deploy can
+      # outlast the one-shot turn limit, and the owner has its own run guards.
+      # Keep waiting while it is live instead of dropping into a one-shot
+      # process that cannot see the owner's session directory.
+      rpc_deadline=$(( $(date +%s) + ${RPC_WAIT_TOTAL_TIMEOUT:-3600} ))
+      while :; do
+        _rpc_left=$(( rpc_deadline - $(date +%s) ))
+        [ "$_rpc_left" -gt 0 ] || break
+        _rpc_slice=600; [ "$_rpc_left" -lt "$_rpc_slice" ] && _rpc_slice="$_rpc_left"
+        if python3 "$RPC_OWNER_SCRIPT" wait --state-dir "$RPC_STATE" \
+             --agent "$AGENT_NAME" --channel "$channel_id" --root "$root_id" \
+             --timeout "$_rpc_slice" >"$rpc_run" 2>>"$rpc_err"; then
+          rpc_done=1
+          break
+        fi
+        _rpc_pending="$(python3 "$RPC_OWNER_SCRIPT" pending --state-dir "$RPC_STATE" \
+             --agent "$AGENT_NAME" --channel "$channel_id" --root "$root_id" \
+             --timeout 5 2>/dev/null || true)"
+        printf '%s' "$_rpc_pending" | grep -q '"live": true' || break
+        echo "[$AGENT_NAME worker-$$] live-steer still running for $msg_id (root=$root_id) - extending wait"
+      done
+    fi
+    if [ "$rpc_done" = 1 ]; then
       # The owner hands back the harness's own one-shot output, so extraction,
       # mirroring and cost accounting downstream work unchanged.
       RUNJSON="$(cat "$rpc_run")" OUTFILE="$out_file" python3 - <<'PY'
@@ -2016,11 +2048,10 @@ if run.get("last") is not None:
     with open(os.environ["OUTFILE"] + ".last", "w") as f:
         f.write(run["last"])
 PY
-      rpc_done=1
       grep -q '"duplicate": true' "$rpc_run" && rpc_dup=1
       echo "[$AGENT_NAME worker-$$] live-steer $rpc_routing $msg_id (root=$root_id)"
     else
-      echo "[$AGENT_NAME worker-$$] rpc owner delivery failed for $msg_id: $(tail -1 "$rpc_err" 2>/dev/null) - one-shot fallback"
+      echo "[$AGENT_NAME worker-$$] rpc owner delivery failed for $msg_id: $(tail -1 "$rpc_err" 2>/dev/null) $(tail -c 200 "$rpc_run" 2>/dev/null) - one-shot fallback"
     fi
     rm -f "$rpc_out" "$rpc_run" "$rpc_err"
     if [ -n "$rpc_mirror_pid" ]; then
@@ -2029,8 +2060,17 @@ PY
   fi
 
   if [ "$rpc_done" = 0 ]; then
+    # The RPC owner stores its pi sessions in its own per-thread dir, not pi's
+    # default project dir. Pass that dir to a pi one-shot fallback or --session
+    # lookup fails ("No session found"), the reply guard kills the live owner,
+    # and the thread goes silent.
+    _fallback_sd=""
+    if [ "$turn_harness" = "pi" ] && [ -n "$root_id" ] \
+         && [ -d "$RPC_STATE/owners/$AGENT_NAME/$channel_id/$root_id" ]; then
+      _fallback_sd="$RPC_STATE/owners/$AGENT_NAME/$channel_id/$root_id"
+    fi
     # Run agent with timeout using harness adapter
-    invoke_harness "$turn_harness" "$out_file" "$prompt" "$harness_model" "$turn_sid" "$work_dir" "$SYSTEM_PROMPT" &
+    invoke_harness "$turn_harness" "$out_file" "$prompt" "$harness_model" "$turn_sid" "$work_dir" "$SYSTEM_PROMPT" "$_fallback_sd" &
     wait_with_timeout $!
   fi
   if [ -n "$mirror_pid" ]; then
@@ -2189,7 +2229,11 @@ PY
     [ "${LIVE_STEERING:-0}" = "1" ] && rpc_stop_owners_for_root "$root_id"
     eff_sid="${new_sid:-$sid}"; [ "$on_fallback" = 1 ] && eff_sid=""
     retry_out="$(mktemp)"
-    invoke_harness "$turn_harness" "$retry_out" "Your previous turn completed without posting any reply. The user is still waiting. Post your response now with the buzz CLI per your instructions. If you are blocked, say so plainly." "$harness_model" "$eff_sid" "$work_dir" "$SYSTEM_PROMPT" &
+    local retry_sd=""
+    [ "$turn_harness" = "pi" ] && [ -n "$root_id" ] \
+      && [ -d "$RPC_STATE/owners/$AGENT_NAME/$channel_id/$root_id" ] \
+      && retry_sd="$RPC_STATE/owners/$AGENT_NAME/$channel_id/$root_id"
+    invoke_harness "$turn_harness" "$retry_out" "Your previous turn completed without posting any reply. The user is still waiting. Post your response now with the buzz CLI per your instructions. If you are blocked, say so plainly." "$harness_model" "$eff_sid" "$work_dir" "$SYSTEM_PROMPT" "$retry_sd" &
     wait_with_timeout $!
     reply="$(extract_harness_field "$turn_harness" "$retry_out" result)"
     retry_sid="$(extract_harness_field "$turn_harness" "$retry_out" session_id)"
