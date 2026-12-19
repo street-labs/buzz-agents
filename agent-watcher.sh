@@ -284,7 +284,7 @@ if ! _single_try; then
     exit 0
   fi
 fi
-trap 'rm -rf "$_single_dir"' EXIT
+trap 'rm -rf "$_single_dir"; [ -n "${stream_pid:-}" ] && kill "$stream_pid" 2>/dev/null' EXIT
 
 # Singleton guard: one watcher per agent. A second copy (duplicate tmux session,
 # relaunch before the old one died) takes the lock non-blocking and exits instead
@@ -2647,7 +2647,96 @@ except Exception:
     pass' 2>/dev/null
 }
 
-# Main loop: poll for messages, spawn workers.
+# --- What to check each pass ---
+# AGENT_STREAM=1: hold one relay subscription open (relay-stream.py) and fetch a channel
+# only when it has a new message. AGENT_STREAM=0, or a stream that is down: fetch every
+# channel every pass. The stream is only ever a way to skip work, so every SWEEP_INTERVAL
+# it is replaced and every channel is fetched anyway.
+AGENT_STREAM="${AGENT_STREAM:-0}"
+RELAY_STREAM_SCRIPT="${RELAY_STREAM_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/relay-stream.py}"
+POLL_INTERVAL="${POLL_INTERVAL:-5}"
+SWEEP_INTERVAL="${SWEEP_INTERVAL:-300}"
+CHORE_INTERVAL="${CHORE_INTERVAL:-15}"   # stall and job checks while the stream is up
+stream_pid=""; stream_ok=0; stream_was=0; stream_next=0
+sweep=1; last_sweep=0; last_chores=0; last_retry=0
+ev_cid=""; ev_id=""
+retry=" "   # channels holding a message we left unseen, or whose fetch failed
+live=""     # "root:channel" of spawned workers. A finished turn can make older messages
+            # answerable (it starts following the thread), so its channel is checked again.
+
+stream_stop() {
+  stream_ok=0
+  [ -n "$stream_pid" ] || return 0
+  kill "$stream_pid" 2>/dev/null; wait "$stream_pid" 2>/dev/null
+  stream_pid=""
+}
+
+# Replace the stream with one for these channels. Returns once the relay has confirmed the
+# subscription, so a fetch made after this cannot miss anything the stream will not report.
+stream_start() {  # $@=channel ids
+  local line="" fifo="$STATE/stream.fifo"
+  stream_stop
+  [ "$SECONDS" -ge "$stream_next" ] || return 1
+  rm -f "$fifo"; mkfifo "$fifo" || return 1
+  exec 8<>"$fifo"   # read-write, so a dead stream never reads as end-of-file
+  python3 "$RELAY_STREAM_SCRIPT" "$@" </dev/null >&8 8<&- 9>&- &
+  stream_pid=$!
+  read -r -t 10 line <&8
+  if [ "$line" = ready ]; then stream_ok=1; return 0; fi
+  stream_stop; stream_next=$((SECONDS + 30))
+  return 1
+}
+
+hold() { case "$retry" in *" $1 "*) ;; *) retry="$retry$1 " ;; esac; }  # $1=channel id
+
+# Sets $due to the channels to fetch this pass. No subprocess when nothing is due.
+pick_due() {
+  local e pid keep="" cids poll=0
+  due=""
+  if [ "$stream_ok" = 0 ] || [ $((SECONDS - last_retry)) -ge "$POLL_INTERVAL" ]; then
+    poll=1; last_retry=$SECONDS
+    for e in $live; do
+      pid=""; { read -r pid < "$WORKERS/root-${e%%:*}.pid"; } 2>/dev/null
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then keep="$keep $e"; else hold "${e#*:}"; fi
+    done
+    live="$keep"
+  fi
+  if [ "$stream_ok" = 0 ] || [ "$sweep" = 1 ] || [ $((SECONDS - last_sweep)) -ge "$SWEEP_INTERVAL" ]; then
+    cids="$(list_channel_ids)"
+    sweep=0; last_sweep=$SECONDS; retry=" "
+    # An empty list is a relay that did not answer: poll until it does.
+    if [ "$AGENT_STREAM" != 1 ] || [ -z "$cids" ]; then stream_stop; else stream_start $cids; fi
+    if [ "$stream_ok" != "$stream_was" ]; then
+      stream_was=$stream_ok
+      [ "$stream_ok" = 1 ] && echo "[$AGENT_NAME] stream up, idle until a message arrives" \
+        || echo "[$AGENT_NAME] stream down, polling every ${POLL_INTERVAL}s"
+    fi
+    due="$cids"
+    return
+  fi
+  [ -n "$ev_cid" ] && due="$ev_cid"
+  [ "$poll" = 1 ] || return 0
+  for e in $retry; do
+    case " $due " in *" $e "*) ;; *) due="$due $e" ;; esac
+  done
+  retry=" "
+}
+
+# Sleep until the stream reports something or a poll interval passes.
+wait_for_work() {
+  local line=""
+  ev_cid=""; ev_id=""
+  if [ "$stream_ok" = 0 ]; then sleep "$POLL_INTERVAL"; return; fi
+  read -r -t "$POLL_INTERVAL" line <&8
+  case "$line" in
+    "") kill -0 "$stream_pid" 2>/dev/null || stream_ok=0 ;;
+    down) stream_ok=0 ;;
+    member) sweep=1 ;;
+    *) ev_cid="${line%% *}"; ev_id="${line#* }" ;;
+  esac
+}
+
+# Main loop: find channels with something to check, spawn workers.
 # Boot baseline: suppress pre-existing HISTORY older than BOOT_GRACE only, so a mention
 # that arrived just before a restart is NOT swallowed (already-answered recent ones
 # stay skipped via the persistent seen list).
@@ -2667,37 +2756,45 @@ done
 publish_owner_tag
 write_channel_map
 prune_worktrees
-last_prune=$(date +%s)
+last_prune=$SECONDS
 link_waits=" "   # summons queued behind a linked thread, logged once each
 cap_waits=" "    # summons held by the turn cap, logged once each
 echo "[$AGENT_NAME] up. model=$AGENT_MODEL repo=$AGENT_REPO pub=${BOT_PUB:0:12} workers=0/$MAX_WORKERS channels=$(list_channel_ids | tr '\n' ' ')"
 
 while true; do
   spawned_roots=" "   # roots dispatched THIS poll cycle (space-delimited)
-  stall_check
-  [ -x "$AGENT_JOB" ] && "$AGENT_JOB" --check
+  if [ "$stream_ok" = 0 ] || [ $((SECONDS - last_chores)) -ge "$CHORE_INTERVAL" ]; then
+    last_chores=$SECONDS
+    [ -s "$STALL" ] && stall_check
+    for jf in "$JOBS"/*.job; do
+      [ -f "$jf" ] && [ -x "$AGENT_JOB" ] && "$AGENT_JOB" --check
+      break
+    done
+  fi
 
   # Periodic prune, not just at boot: a long-running watcher never re-checked
   # slots whose PR merged after startup, so threads that resolved post-boot held
   # their slots until the next restart. Cheap in the steady state: one gh pr view
   # per tracked worktree, and the orphan sweep only touches rowless dirs.
-  now=$(date +%s)
-  if [ $((now - last_prune)) -ge "$PRUNE_INTERVAL" ]; then
-    last_prune=$now
+  if [ $((SECONDS - last_prune)) -ge "$PRUNE_INTERVAL" ]; then
+    last_prune=$SECONDS
     prune_worktrees
   fi
 
+  pick_due
   # Wait if at max worker capacity
-  while [ "$(active_worker_count)" -ge "$MAX_WORKERS" ]; do
+  while [ -n "$due" ] && [ "$(active_worker_count)" -ge "$MAX_WORKERS" ]; do
     sleep 2
   done
 
-  for cid in $(list_channel_ids); do
+  for cid in $due; do
     case "$KNOWN" in *"$cid"*) : ;; *) KNOWN="${KNOWN}${cid}
 "; echo "[$AGENT_NAME] now watching new channel $cid"; write_channel_map ;; esac
 
     MSGS="$("$BUZZ" messages get --channel "$cid" 2>/dev/null)"
-    [ -z "$MSGS" ] && continue
+    [ -z "$MSGS" ] && { hold "$cid"; continue; }
+    # The stream can run ahead of the fetch: look once more if the new message is not in it.
+    [ "$cid" = "$ev_cid" ] && case "$MSGS" in *"$ev_id"*) ;; *) hold "$cid" ;; esac
 
     mo=0; is_summon_only "$cid" && mo=1   # summon-only (guest) in this channel?
 
@@ -2705,12 +2802,16 @@ while true; do
     # watcher decides every turn; everyone else waits for a blackboard tap.
     # Non-salon channels are byte-for-byte the pre-salon path (AC-salon-flagoff).
     if [ -n "$AGENT_SALON_CHANNELS" ] && is_salon_channel "$cid"; then
-      [ "$AGENT_NAME" = "$AGENT_SALON_ARBITER" ] && salon_arbiter_pass "$cid" "$MSGS"
+      # The arbiter leaves messages unseen for several reasons, so it keeps polling.
+      [ "$AGENT_NAME" = "$AGENT_SALON_ARBITER" ] && { salon_arbiter_pass "$cid" "$MSGS"; hold "$cid"; }
       continue
     fi
 
     while IFS=$'\t' read -r id b64 root_id threaded directly agent_turns; do
       [ -z "$id" ] && continue
+      # FILTER only prints unseen messages, so whatever happens to this one below, look at
+      # the channel again next poll. That covers every reason for leaving it unseen.
+      retry_was="$retry"; hold "$cid"
 
       # Skip if already being worked on
       [ -f "$WORKERS/$id.pid" ] && continue
@@ -2727,6 +2828,7 @@ while true; do
         case "$cap_waits" in *" $id "*) ;; *)
           echo "[$AGENT_NAME] turn cap ($agent_turns agent turns) - holding $id until a human posts in $root_id"
           cap_waits="$cap_waits$id " ;; esac
+        retry="$retry_was"   # only a new post can release it, and that wakes us by itself
         continue
       fi
 
@@ -2777,6 +2879,7 @@ except Exception: pass' 2>/dev/null)"
             ( flock 200; echo "$id" >> "$SEEN" ) 200>"$SEEN.lock"
             spawn_worker "$salon_trigger" "$salon_cid" "$salon_content" "$salon_root" 1 1 "$salon_msgs" "$salon_depth" &
             echo $! > "$WORKERS/root-$salon_root.pid"
+            live="$live $salon_root:$salon_cid"
             continue
           else
             echo "[$AGENT_NAME salon] malformed tap record $id: $(printf '%s' "$content" | tr '\n' ' ' | cut -c1-120)"
@@ -2803,9 +2906,10 @@ except Exception: pass' 2>/dev/null)"
       spawn_worker "$id" "$cid" "$content" "$root_id" "$threaded" "$directly" "$MSGS" &
       echo $! > "$rootpid"
       spawned_roots="$spawned_roots$root_id "
+      live="$live $root_id:$cid"
 
     done < <(printf '%s' "$MSGS" | python3 -c "$FILTER" "$SEEN" "$OWNER" "$AGENT_NAME" "$THREADS" "$AGENT_PEERS_FILE" "$BOT_PUB" "$mo" "$AGENT_ASSIST_FILE" "${AGENT_THREAD_FOLLOW_PEERS:-}" "${AGENT_ROSTER_FILE:-}")
   done
 
-  sleep 5
+  wait_for_work
 done

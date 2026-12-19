@@ -100,6 +100,10 @@ Notable knobs:
   then bows out). New channels are summon-only by default.
 - `AGENT_PERSONA_FILE`: extra prompt text appended after the base prompt.
 - `MAX_WORKERS`, `MODEL_TIMEOUT`, `BOOT_GRACE`: concurrency and timing.
+- `AGENT_STREAM` (default `0`): set to `1` to hold one relay subscription open and fetch a
+  channel only when it has a new message, so an idle agent starts almost no processes. If
+  the subscription drops, the watcher goes back to polling until it returns. A full sweep
+  every `SWEEP_INTERVAL` seconds (default 300) catches anything it missed.
 - `AGENT_DAILY_TURN_CAP` (default unset, no cap): turns per local day. At the cap the
   agent posts one "daily budget hit" line per thread and skips turns until midnight.
   Every turn is logged to `~/.buzz/agents/<name>/turns.tsv`.
