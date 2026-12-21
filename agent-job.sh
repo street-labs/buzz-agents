@@ -165,6 +165,19 @@ case "$tool" in
   swift*)            class=swift ;;
   gradle*)           class=gradle ;;
 esac
+# Wrappers like `just deploy` / `just beta` run xcodebuild inside a recipe, so the
+# first token is `just`. Without this they bypass the heavy seat and deadlock with
+# a direct xcodebuild on the shared SwiftPM repositories cache (2026-12-21).
+if [ -z "$class" ]; then
+  case "$tool" in
+    just|make)
+      args=" ${c#"$tool"} "
+      case "$args" in
+        *" deploy"*|*" beta"*|*" archive"*|*" build"*|*" test"*|*" snapshots"*|*" release"*|*" pre-push"*|*" testflight"*|*" ios-"*)
+          class=xcodebuild ;;
+      esac ;;
+  esac
+fi
 lock=""
 if [ -n "$class" ]; then
   hlocks="$HOME/.buzz/locks"
