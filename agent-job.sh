@@ -141,17 +141,42 @@ while :; do   # strip wrapper shells so `bash -c "xcodebuild ..."` keys on xcode
   case "$c" in
     bash\ -c\ *|sh\ -c\ *|bash\ *|sh\ *|env\ *|setsid\ *|nohup\ *|nice\ *|sudo\ *|command\ *|timeout\ *|-c\ *|exec\ *)
       c="${c#* }" ;;
+    # `cd somewhere && xcodebuild ...` must key on xcodebuild, not cd (observed
+    # stale tool-cd.lock dirs from wrapped commands).
+    cd\ *)
+      c="${c#*&&}"; c="${c# }" ;;
     *) break ;;
   esac
 done
-tool="${c%% *}"
-tool="$(basename "$tool")"
+tool="$(basename "${c%% *}")"
+tool="${tool//[^A-Za-z0-9._-]/}"
+# Heavy build tools get a HOST-WIDE lock, keyed on tool class, in a dir shared by
+# every agent. The per-agent $JOBS dir hid coffee-shop and gatekeeper
+# concurrent xcodebuilds on the same repo from each other (2026-10 handoff:
+# 47 min at "Resolve Package Graph", ~0% CPU). Keying on class, not repo, also
+# makes cross-repo swift test / xcodebuild runs queue instead of racing.
+# Non-heavy tools keep the per-repo lock: unrelated jobs (deploy, cargo) must
+# not queue behind each other. No host-wide load cap here on purpose - the class
+# locks already cap the contending case, and warm-slots.sh owns the idle-load
+# gate for prewarming.
+class=""
+case "$tool" in
+  xcodebuild*|xcrun) class=xcodebuild ;;
+  swift*)            class=swift ;;
+  gradle*)           class=gradle ;;
+esac
 lock=""
-# Hash a STRING (not a file path - md5/md5sum error on directories). md5(1) -q is
-# macOS-only; fall back to md5sum on Linux. Inline here: the runner is its own
-# bash -c child and cannot call functions defined in the parent script.
-[ -n "$tool" ] && top="$(git rev-parse --show-toplevel 2>/dev/null)" \
-  && lock="$jobsdir/repo-$(if command -v md5 >/dev/null 2>&1; then printf %s "$top" | md5 -q; else printf %s "$top" | md5sum | cut -d" " -f1; fi)-tool-${tool//[^A-Za-z0-9._-]/}.lock"
+if [ -n "$class" ]; then
+  hlocks="$HOME/.buzz/locks"
+  mkdir -p "$hlocks" 2>/dev/null
+  lock="$hlocks/heavy-${class}.lock"
+elif [ -n "$tool" ]; then
+  # Hash a STRING (not a file path - md5/md5sum error on directories). md5(1) -q is
+  # macOS-only; fall back to md5sum on Linux. Inline here: the runner is its own
+  # bash -c child and cannot call functions defined in the parent script.
+  top="$(git rev-parse --show-toplevel 2>/dev/null)" \
+    && lock="$jobsdir/repo-$(if command -v md5 >/dev/null 2>&1; then printf %s "$top" | md5 -q; else printf %s "$top" | md5sum | cut -d" " -f1; fi)-tool-${tool}.lock"
+fi
 if [ -n "$lock" ]; then
   echo "agent-job: waiting for a seat, another $tool job is running in this repo" > "$log"
   while ! mkdir "$lock" 2>/dev/null; do

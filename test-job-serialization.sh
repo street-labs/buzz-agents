@@ -38,25 +38,32 @@ t0=$(date +%s)
 sleep 1
 [ -f "$T/other-tool-ran" ] || fail "different-tool job wrongly queued behind the xcodebuild lock"
 [ -f "$T/unrelated-ran" ] || fail "non-build job wrongly queued behind the xcodebuild lock"
-# while the xcodebuild job runs, exactly one lock exists and the queued one has not started
-locks="$(ls "$JOBS"/repo-*-tool-xcodebuild.lock 2>/dev/null | wc -l | tr -d ' ')"
-[ "$locks" = "1" ] || fail "expected exactly 1 xcodebuild lock while job 1 runs, saw $locks"
+# while the xcodebuild job runs, exactly one lock exists and the queued one has not
+# started. Heavy tools lock host-wide (shared across agents), keyed on tool class.
+locks="$(ls "$HOME/.buzz/locks"/heavy-xcodebuild.lock 2>/dev/null | wc -l | tr -d ' ')"
+[ "$locks" = "1" ] || fail "expected exactly 1 host-wide xcodebuild lock while job 1 runs, saw $locks"
 [ -f "$T/second-ran" ] && fail "same-tool job 2 started while job 1 held the lock"
+# a cd-wrapped xcodebuild keys on xcodebuild, not cd
+"$DIR/agent-job.sh" --label "cd wrapped" -- bash -c "cd $T/repo && xcodebuild build; echo now > $T/cd-ran" >/dev/null 2>&1
+sleep 1
+[ -f "$T/cd-ran" ] && fail "cd-wrapped xcodebuild wrongly started while job 1 held the lock"
+[ -f "$HOME/.buzz/locks/tool-cd.lock" ] && fail "cd wrapper took the lock name"
 # job 2 must run after job 1 finishes (~4s), not before
 for _ in $(seq 1 30); do [ -f "$T/second-ran" ] && break; sleep 1; done
 [ -f "$T/second-ran" ] || fail "job 2 never ran"
 elapsed=$(( $(date +%s) - t0 ))
 [ "$elapsed" -ge 3 ] || fail "job 2 did not queue behind job 1 (elapsed ${elapsed}s)"
-# the lock is released when the holder exits
+# the lock is released when the holder exits (the cd-wrapped job queued behind
+# job 1, so wait it out too)
+for _ in $(seq 1 30); do [ -f "$T/cd-ran" ] && break; sleep 1; done
+[ -f "$T/cd-ran" ] || fail "cd-wrapped job never ran"
 sleep 1
-[ -z "$(ls "$JOBS"/repo-*tool-*.lock 2>/dev/null)" ] || fail "tool lock not released after holder exit"
+[ -z "$(ls "$HOME/.buzz/locks"/heavy-*.lock 2>/dev/null)" ] || fail "heavy lock not released after holder exit"
 
-# a stale lock (holder died) is stolen, not waited on. Compute the lock name
-# exactly as agent-job.sh does (hash of the string, not a file path), so this
-# test cannot pass vacuously against a name the runner never uses.
-top="$(git -C "$T/repo" rev-parse --show-toplevel)"
-real_lock="$JOBS/repo-$(printf %s "$top" | md5 -q)-tool-xcodebuild.lock"
-rm -rf "$JOBS"/repo-*tool-*.lock; mkdir -p "$real_lock"; echo "pid=999999" > "$real_lock/pid"
+# a stale lock (holder died) is stolen, not waited on. The heavy lock name is
+# fixed (host-wide class key), so this test cannot pass vacuously.
+real_lock="$HOME/.buzz/locks/heavy-xcodebuild.lock"
+rm -rf "$HOME/.buzz/locks"/heavy-*.lock; mkdir -p "$real_lock"; echo "pid=999999" > "$real_lock/pid"
 t0=$(date +%s)
 "$DIR/agent-job.sh" --label "steal" -- bash -c 'xcodebuild build' >/dev/null 2>&1
 sleep 2  # detached job needs a moment to steal the stale lock
