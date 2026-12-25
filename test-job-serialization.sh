@@ -60,6 +60,20 @@ for _ in $(seq 1 30); do [ -f "$T/cd-ran" ] && break; sleep 1; done
 sleep 1
 [ -z "$(ls "$HOME/.buzz/locks"/heavy-*.lock 2>/dev/null)" ] || fail "heavy lock not released after holder exit"
 
+# wrapper recipes that run xcodebuild inside must take the heavy seat too,
+# keyed as the xcodebuild class, not 'just' / 'make'
+"$DIR/agent-job.sh" --label "just deploy" -- bash -c 'just deploy geist; sleep 4' >/dev/null 2>&1 &
+justpid=$!
+for _ in $(seq 1 120); do [ -d "$HOME/.buzz/locks/heavy-xcodebuild.lock" ] && break; sleep 0.5; done
+[ -d "$HOME/.buzz/locks/heavy-xcodebuild.lock" ] || fail "just deploy did not take the heavy-xcodebuild seat"
+"$DIR/agent-job.sh" --label "make beta" -- bash -c 'make beta; echo now > '"$T"'/make-beta-ran' >/dev/null 2>&1
+[ -f "$T/make-beta-ran" ] && fail "make beta wrongly started while just deploy held the heavy seat"
+wait "$justpid" 2>/dev/null
+for _ in $(seq 1 30); do [ -f "$T/make-beta-ran" ] && break; sleep 1; done
+[ -f "$T/make-beta-ran" ] || fail "make beta never ran"
+sleep 1
+[ -z "$(ls "$HOME/.buzz/locks"/heavy-*.lock 2>/dev/null)" ] || fail "heavy lock not released after just/make jobs"
+
 # a stale lock (holder died) is stolen, not waited on. The heavy lock name is
 # fixed (host-wide class key), so this test cannot pass vacuously.
 real_lock="$HOME/.buzz/locks/heavy-xcodebuild.lock"
