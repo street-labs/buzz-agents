@@ -1807,8 +1807,11 @@ worker() {
   reaction_target="$root_id"; [ -z "$reaction_target" ] && reaction_target="$msg_id"
   "$BUZZ" reactions add --event "$reaction_target" --emoji '👀' >/dev/null 2>&1 || true
   # Clear any ⏳ from a previous wait-directive turn: a worker starting on this
-  # thread (new message or stall auto-resume) means the wait is over.
-  "$BUZZ" reactions remove --event "$reaction_target" --emoji '⏳' >/dev/null 2>&1 || true
+  # thread (new message or stall auto-resume) means the wait is over. Keep it when
+  # a background agent-job is still live, since the hourglass also represents that job.
+  if ! job_live_for_thread "${root_id:-$msg_id}"; then
+    "$BUZZ" reactions remove --event "$reaction_target" --emoji '⏳' >/dev/null 2>&1 || true
+  fi
 
   # When only following a thread (not directly addressed), let the agent stay silent
   # by replying [[SKIP]] (suppressed below).
@@ -2344,7 +2347,9 @@ PY
   if { [ -z "$reply" ] || [ "$reply" = "null" ]; } && [ "$directly" = "1" ] && [ "$watcher_action" != "mute" ]; then
     echo "[$AGENT_NAME worker-$$] empty reply on $msg_id - acknowledged without posting"
     "$BUZZ" reactions add --event "$reply_target" --emoji '👀' >/dev/null 2>&1 || true
-    "$BUZZ" reactions remove --event "$reply_target" --emoji '⏳' >/dev/null 2>&1 || true
+    if ! job_live_for_thread "$root_id"; then
+      "$BUZZ" reactions remove --event "$reply_target" --emoji '⏳' >/dev/null 2>&1 || true
+    fi
     rm -f "$WORKERS/$msg_id.pid" "$WORKERS/root-$root_id.pid"
     return 0
   fi
@@ -2403,7 +2408,10 @@ except Exception:
 
   # Remove 👀 from thread root before posting final reaction
   "$BUZZ" reactions remove --event "$reply_target" --emoji '👀' >/dev/null 2>&1 || true
-  "$BUZZ" reactions remove --event "$reply_target" --emoji '⏳' >/dev/null 2>&1 || true
+  # Keep ⏳ while an agent-job is still live; otherwise clear any wait-directive hourglass.
+  if ! job_live_for_thread "$root_id"; then
+    "$BUZZ" reactions remove --event "$reply_target" --emoji '⏳' >/dev/null 2>&1 || true
+  fi
 
   # Capture both streams: the CLI reports failures as JSON on stdout, so redirecting
   # into a variable is the only way to learn why a post was rejected. Discarding it
@@ -2494,10 +2502,11 @@ except Exception:
     else
       # 💬 = waiting for your response (agent finished turn, thread still open)
       "$BUZZ" reactions add --event "$reply_target" --emoji '💬' >/dev/null 2>&1 || true
-      # ⏳ = the turn ended with a [[WATCHER: wait]] directive: agent declared a
-      # bounded wait on an in-progress task, so mark it visibly as waiting-on-task.
-      [ "$watcher_action" = "wait" ] \
-        && "$BUZZ" reactions add --event "$reply_target" --emoji '⏳' >/dev/null 2>&1 || true
+      # ⏳ = the agent declared a [[WATCHER: wait]] or a background agent-job is
+      # still running on this thread, so mark it visibly as waiting-on-task.
+      if [ "$watcher_action" = "wait" ] || job_live_for_thread "$root_id"; then
+        "$BUZZ" reactions add --event "$reply_target" --emoji '⏳' >/dev/null 2>&1 || true
+      fi
       echo "[$AGENT_NAME worker-$$] completed $msg_id (waiting${watcher_action:+, action=$watcher_action})"
     fi
 

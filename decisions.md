@@ -235,3 +235,9 @@ posting the "(no reply produced)" placeholder, the watcher acknowledges a
 direct ask with a 👀 reaction and leaves failure details in the watcher log.
 Follow-along turns keep staying fully silent. Reason: empty placeholders add
 thread noise without information; the reaction says "seen, nothing to say".
+
+2026-12-25: Fixed agent-job hourglass being cleared when its launching turn
+finished (ported from borg 21607bc). The watcher now preserves/restores the
+thread-root ⏳ while a background agent-job is live (and still swaps it off
+when a new turn starts on a thread with no live job); added
+test-hourglass-job.sh as a regression test.

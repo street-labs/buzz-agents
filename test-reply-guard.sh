@@ -17,6 +17,7 @@ extract_harness_field() { :; }
 set_session() { :; }
 BUZZ=buzz
 reactions() { :; }
+job_live_for_thread() { return 1; }
 WORKERS=$(mktemp -d)
 AGENT_NAME=t; STATE=/tmp; msg_id=m; turn_harness=x; harness_model=x; work_dir=.; SYSTEM_PROMPT=x
 on_fallback=0; new_sid=; sid=; root_id=r
