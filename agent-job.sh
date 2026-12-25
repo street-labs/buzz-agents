@@ -45,10 +45,55 @@ fi
 
 field() { sed -n "s/^$2=//p" "$1" | tail -1; }
 
+# Stable key for a repo top-level path, shared by killed-job markers and --check.
+repo_key() {
+    if command -v md5 >/dev/null 2>&1; then printf %s "$1" | md5 -q
+    else printf %s "$1" | md5sum | cut -d" " -f1; fi
+}
+
+write_kill_marker() {  # $1=job record path
+    local top key marker
+    top="$(field "$1" top)"; [ -n "$top" ] || top="$(field "$1" cwd)"
+    [ -n "$top" ] || return 0
+    key="$(repo_key "$top")"
+    mkdir -p "$HOME/.buzz/locks" 2>/dev/null || true
+    marker="$HOME/.buzz/locks/killed-$key.marker"
+    printf 'time=%s\nlabel=%s\nlog=%s\npid=%s\ntop=%s\n' \
+        "$(date +%s)" "$(field "$1" label)" "$(field "$1" log)" \
+        "$(field "$1" pid)" "$top" > "$marker" 2>/dev/null || true
+}
+
+# Two records can end up pointing at one pid when a job is re-armed or copied.
+# Only the record whose rc the wrapper writes is real; the other must not later
+# post a bogus "stopped without verdict". When the pid is still live leave both
+# alone; once an rc appears or the pid dies, keep the winner and drop duplicates.
+prune_duplicate_jobs() {
+    local job other pid
+    for job in "$JOBS"/*.job; do
+        [ -f "$job" ] || continue
+        pid="$(field "$job" pid)"
+        [ -n "$pid" ] || continue
+        for other in "$JOBS"/*.job; do
+            [ -f "$other" ] || continue
+            [ "$other" = "$job" ] && continue
+            [ "$(field "$other" pid)" = "$pid" ] || continue
+            if [ -f "${other%.job}.rc" ] && [ ! -f "${job%.job}.rc" ]; then
+                rm -f "$job"
+                break
+            fi
+            if [ ! -f "${job%.job}.rc" ] && ! kill -0 "$pid" 2>/dev/null && [[ "$other" > "$job" ]]; then
+                rm -f "$job"
+                break
+            fi
+        done
+    done
+}
+
 # Report every job that has stopped, one message each, then forget it. A job is over
 # when its rc file exists (it ran to the end) or when its pid is gone without one (it
 # was killed, and nothing else anywhere will report that).
 check() {
+    prune_duplicate_jobs
     for job in "$JOBS"/*.job; do
         [ -f "$job" ] || continue
         # A failed post retries with linear backoff (attempts * BACKOFF_BASE) and is
@@ -62,6 +107,7 @@ check() {
             # alive; check the ppid chain if that ever actually bites.
             kill -0 "$(field "$job" pid)" 2>/dev/null && continue
             rc="killed"
+            write_kill_marker "$job"
         fi
         label="$(field "$job" label)"; log="$(field "$job" log)"
         if [ "$rc" = "killed" ]; then
@@ -95,11 +141,35 @@ check() {
     done
 }
 
-label=""; log=""
+stop_all() {  # $1=scope (thread|agent)
+    local job pid label
+    for job in "$JOBS"/*.job; do
+        [ -f "$job" ] || continue
+        if [ "$1" = "thread" ]; then
+            [ "$(field "$job" channel)" = "$channel" ] || continue
+            [ "$(field "$job" thread)" = "$thread" ] || continue
+        fi
+        pid="$(field "$job" pid)"; label="$(field "$job" label)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+            sleep 0.3
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+            fi
+        fi
+        rm -f "$job" "${job%.job}.rc"
+        echo "stopped pid=${pid:-?} label=${label:-?}"
+    done
+    "$BUZZ" reactions remove --event "$thread" --emoji '⏳' >/dev/null 2>&1 || true
+}
+
+label=""; log=""; stop_mode=""; stop_scope="thread"
 channel="${BUZZ_CHANNEL:-}"; thread="${BUZZ_THREAD:-}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --check)   check; exit 0 ;;
+        --stop-all) stop_mode=1; shift ;;
+        --all)     stop_scope="agent"; shift ;;
         --label)   label="$2"; shift 2 ;;
         --channel) channel="$2"; shift 2 ;;
         --thread)  thread="$2"; shift 2 ;;
@@ -108,7 +178,13 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
-[ $# -gt 0 ] || { echo "usage: agent-job.sh [--label L] [--log F] -- <command>" >&2; exit 2; }
+if [ -n "$stop_mode" ]; then
+    : "${channel:?pass --channel, or run where BUZZ_CHANNEL is set}"
+    : "${thread:?pass --thread, or run where BUZZ_THREAD is set}"
+    stop_all "$stop_scope"
+    exit 0
+fi
+[ $# -gt 0 ] || { echo "usage: agent-job.sh [--label L] [--log F] [--stop-all [--all]] -- <command>" >&2; exit 2; }
 : "${channel:?pass --channel, or run where BUZZ_CHANNEL is set}"
 : "${thread:?pass --thread, or run where BUZZ_THREAD is set}"
 
@@ -137,6 +213,10 @@ log="${log:-$JOBS/$id.log}"
 # `make clean` queue behind each other. Key on targets too if that ever hurts.
 runner='log="$1"; rcf="$2"; jobsdir="$3"; shift 3
 c="$*"
+top="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
+if command -v md5 >/dev/null 2>&1; then rkey="$(printf %s "$top" | md5 -q)"
+else rkey="$(printf %s "$top" | md5sum | cut -d" " -f1)"; fi
+rmarker="$HOME/.buzz/locks/killed-$rkey.marker"
 while :; do   # strip wrapper shells so `bash -c "xcodebuild ..."` keys on xcodebuild
   case "$c" in
     bash\ -c\ *|sh\ -c\ *|bash\ *|sh\ *|env\ *|setsid\ *|nohup\ *|nice\ *|sudo\ *|command\ *|timeout\ *|-c\ *|exec\ *)
@@ -185,7 +265,29 @@ if [ -n "$lock" ]; then
     sleep 10
   done
   echo "pid=$$" > "$lock/pid"; : > "$log"
-  trap "rm -rf \"\$lock\"" EXIT
+fi
+cleanup_lock() { [ -n "$lock" ] && rm -rf "$lock"; }
+mark_killed() {
+  mkdir -p "$HOME/.buzz/locks" 2>/dev/null
+  printf "time=%s\nlabel=%s\nlog=%s\npid=%s\ntop=%s\n" "$(date +%s)" "$tool" "$log" "$$" "$top" > "$rmarker" 2>/dev/null || true
+}
+on_signal() { mark_killed; cleanup_lock; exit 143; }
+trap cleanup_lock EXIT
+trap on_signal TERM INT HUP
+if [ -f "$rmarker" ]; then
+  echo "agent-job: previous job in this repo was killed; clearing stale build state" >> "$log"
+  if [ -x "$top/.buzz/job-cleanup" ]; then
+    if (cd "$top" && ./.buzz/job-cleanup) >> "$log" 2>&1; then
+      echo "agent-job: cleanup hook completed" >> "$log"
+    else
+      crc=$?
+      echo "agent-job: cleanup hook failed rc=$crc" >> "$log"
+      printf "%s" "$crc" > "$rcf"; exit "$crc"
+    fi
+  else
+    echo "agent-job: no executable .buzz/job-cleanup hook in $top; continuing without cleanup" >> "$log"
+  fi
+  rm -f "$rmarker"
 fi
 "$@" >"$log" 2>&1; printf "%s" "$?" > "$rcf"'
 detach='import os, sys
@@ -200,8 +302,9 @@ else
     python3 -c "$detach" bash -c "$runner" _ "$log" "${job%.job}.rc" "$JOBS" "$@" >/dev/null 2>&1 &
 fi
 
-printf 'channel=%s\nthread=%s\nlabel=%s\nlog=%s\npid=%s\n' \
-    "$channel" "$thread" "${label:-$1}" "$log" "$!" > "$job.tmp"
+job_top="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
+printf 'channel=%s\nthread=%s\nlabel=%s\nlog=%s\npid=%s\ncwd=%s\ntop=%s\n' \
+    "$channel" "$thread" "${label:-$1}" "$log" "$!" "$(pwd -P)" "$job_top" > "$job.tmp"
 mv "$job.tmp" "$job"   # only now is it visible to --check, pid included
 
 # The watcher's 👀 means a turn is running, and the turn is about to end. ⏳ on the
