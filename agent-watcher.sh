@@ -967,6 +967,10 @@ resurrect_branch() {
 #
 # A slot the current thread list still claims is never touched at either tier.
 SLOT_STALE_DAYS="${SLOT_STALE_DAYS:-3}"
+# Keep at most this many slot worktrees per agent. Clean, stale slots beyond
+# the cap are removed (their branch is kept); caches alone still added up to
+# tens of GB across 100+ slots. See prune_excess_slots.
+SLOT_MAX_SLOTS="${SLOT_MAX_SLOTS:-12}"
 # How often the periodic prune (boot prune + orphan sweep) re-runs in the main loop.
 PRUNE_INTERVAL="${PRUNE_INTERVAL:-600}"
 
@@ -1305,7 +1309,56 @@ prune_worktrees() {
     cleanup_worktree "$root" && n=$((n + 1))
   done < "$WORKTREES"
   sweep_orphan_slot_dirs
+  # Bound recycled-slot build caches: slots idle for SLOT_STALE_DAYS lose their
+  # .build/.derivedData/DerivedData/.swiftpm output (source and branches stay).
+  local gc
+  gc="$(cd "$(dirname "$0")" && pwd)/slot-cache-gc.sh"
+  if [ -x "$gc" ]; then
+    "$gc" --age-days "$SLOT_STALE_DAYS" "$STATE" 2>&1 | tail -1 | sed "s/^/[$AGENT_NAME] /" >&2
+  fi
+  prune_excess_slots
   echo "[$AGENT_NAME] prune swept $n tracked worktrees"
+}
+
+# Remove clean, stale slot worktrees beyond SLOT_MAX_SLOTS, oldest first.
+# "Clean" means no uncommitted files and no commits missing from a remote, so
+# nothing is lost: git worktree remove drops the tree, the branch stays in the
+# repo, and the WORKTREES row is cleared so the path no longer looks claimed.
+# A slot with any file modified within SLOT_STALE_DAYS or any unpushed/dirty
+# work is never touched.
+prune_excess_slots() {
+  local repo_name base_dir keep="$SLOT_MAX_SLOTS" slot removed=0 total
+  repo_name="$(basename "$AGENT_REPO")"
+  base_dir="$(dirname "$AGENT_REPO")/${repo_name}-worktrees"
+  [ -d "$base_dir" ] || return 0
+  total="$(find "$base_dir" -mindepth 1 -maxdepth 1 -type d -name '*-slot-*' 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$total" -gt "$keep" ] || return 0
+  local candidates=()
+  while IFS= read -r slot; do
+    [ -d "$slot" ] || continue
+    slot_is_stale "$slot" || continue
+    [ -z "$(git -C "$slot" status --porcelain 2>/dev/null)" ] || continue
+    [ -z "$(git -C "$slot" log --oneline HEAD --not --remotes 2>/dev/null)" ] || continue
+    candidates+=("$slot")
+  done < <(ls -dt "$base_dir"/*-slot-* 2>/dev/null)
+  local n="${#candidates[@]}" i
+  # ls -dt is newest first; candidates are newest first too, so keep the first
+  # `keep` overall and only remove clean stale ones past the total cap.
+  local removable=$(( total - keep ))
+  [ "$removable" -gt 0 ] || return 0
+  for ((i=n-1; i>=0 && removable>0; i--)); do
+    slot="${candidates[$i]}"
+    [ -d "$slot" ] || continue
+    local tmp; tmp="$(mktemp)"
+    (
+      flock 200
+      awk -F'\t' -v p="$slot" '$2!=p' "$WORKTREES" > "$tmp" 2>/dev/null || true
+      mv "$tmp" "$WORKTREES"
+    ) 200>"$WORKTREES.lock"
+    ( cd "$AGENT_REPO" && git worktree remove --force "$slot" >/dev/null 2>&1 ) || rm -rf "$slot"
+    removed=$((removed + 1)); removable=$((removable - 1))
+  done
+  echo "[$AGENT_NAME] pruned $removed excess stale slots (cap $keep)" >&2
 }
 
 # Sweep slot directories that no worktrees.tsv row claims (orphaned by a crashed
