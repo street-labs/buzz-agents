@@ -75,6 +75,16 @@ RUNTIME_ENV = (
 )
 
 
+def is_silent_no_output(text):
+    # Mirrors the watcher's literal "NO OUTPUT" detection, ignoring watcher
+    # directives and punctuation, so a trailing bow-out never hides an earlier
+    # report produced in the same run.
+    lines = [line for line in (text or "").splitlines()
+             if not line.strip().startswith("[[WATCHER:")]
+    compact = "".join(ch for ch in "\n".join(lines) if ch.isalnum()).lower()
+    return compact == "nooutput"
+
+
 def runtime_fingerprint():
     # A daemon inherits its environment once. Hash secrets so submitters can
     # detect a stale key without persisting or transmitting the key itself.
@@ -477,6 +487,14 @@ class PiOwner(Owner):
             # Buffered deltas still cover an abort mid-message.
             self._live_end()
             text = self.texts[-1] if self.texts else "".join(self.buf)
+            if self.texts and is_silent_no_output(text):
+                # A steered duplicate arriving after the answer often makes the
+                # model reply "NO OUTPUT"; keep the last substantive message
+                # from this run as the final reply instead of muting the thread.
+                for earlier in reversed(self.texts[:-1]):
+                    if not is_silent_no_output(earlier):
+                        text = earlier
+                        break
             usage = list(self.usage)
             if self.cap_reason:
                 text += "\n\nStopped by the live-steering guard: %s. Use /fresh or start a new thread before continuing." % self.cap_reason
