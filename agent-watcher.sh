@@ -1372,6 +1372,13 @@ stall_is_open_ended() {  # $1 = reply text
   printf '%s' "$last" | grep -qiE "(${STALL_ENDWORDS})[.!,:]?[[:space:]]*$"
 }
 
+# Replies that explicitly say there was nothing to do are finished turns, not
+# blocked ones. Jev otherwise reads "No output" / "Not addressed to me" as blocked
+# and posts a spurious human-input stall alert.
+is_noop_reply() {  # $1 = reply text
+  printf '%s' "$1" | head -c 400 | grep -qiE '^[[:space:]]*(no output|not addressed to|nothing actionable|no action( needed)?|already (handled|merged|reviewed|done|fixed)|no further action|not my task|this (is|was) a (recap|status update|stale))'
+}
+
 # Print the job files of background agent-jobs (agent-job.sh) still running for this
 # thread: job file present, no rc yet, pid alive. A dead-pid job is not live - --check
 # will report it as killed, and the thread should get a resume, not silence.
@@ -1424,6 +1431,8 @@ stall_watch_record() {  # $1=root $2=channel $3=reply $4=declared_wait_secs
   now="$(date +%s)"
   if [ "$wsecs" -gt 0 ]; then
     keep=1  # declared wait: the agent promised to report back, always watch
+  elif is_noop_reply "$reply"; then
+    keep=0  # a no-op reply is a finished turn, never a stall
   else
     # Jev is the decider (done -> drop, wip/blocked -> watch). Empty output
     # (flag off, no key, API error, low confidence) -> regex fallback.
@@ -2085,6 +2094,17 @@ PY
     # Run agent with timeout using harness adapter
     invoke_harness "$turn_harness" "$out_file" "$prompt" "$harness_model" "$turn_sid" "$work_dir" "$SYSTEM_PROMPT" "$_fallback_sd" &
     wait_with_timeout $!
+    # A saved session id can outlive its session file (harness switch, pruned
+    # session dir, stale state). Pi/Claude then exit without answering and the
+    # thread goes silent on every later message. Clear the stale mapping and
+    # rerun this turn once from a fresh session.
+    if [ -n "$turn_sid" ] && [ -n "$root_id" ] && grep -qE "No session found matching|No conversation found" "$out_file" 2>/dev/null; then
+      echo "[$AGENT_NAME worker-$$] saved session $turn_sid missing for $root_id - retrying fresh"
+      reset_thread_session "$root_id"
+      turn_sid=""; sid=""
+      invoke_harness "$turn_harness" "$out_file" "$prompt" "$harness_model" "" "$work_dir" "$SYSTEM_PROMPT" &
+      wait_with_timeout $!
+    fi
   fi
   if [ -n "$mirror_pid" ]; then
     kill "$mirror_pid" 2>/dev/null; wait "$mirror_pid" 2>/dev/null || true
@@ -2221,6 +2241,14 @@ PY
       esac
       [ "$stall_wait_secs" -gt 0 ] || stall_wait_secs="$STALL_DEFAULT_WAIT"
     fi
+  fi
+
+  # Models sometimes answer the "produce NO OUTPUT" instruction literally. Treat a
+  # bare NO OUTPUT reply as a silent bow-out instead of posting it or re-prompting.
+  reply_compact="$(printf '%s' "${reply:-}" | tr -d '[:space:][:punct:]' | tr '[:upper:]' '[:lower:]')"
+  if [ "$reply_compact" = "nooutput" ]; then
+    reply=""
+    [ -z "$watcher_action" ] && watcher_action="mute"
   fi
 
   # Reply guard (mirrors upstream buzz-agent's BUZZ_AGENT_REQUIRE_REPLY): a turn that
@@ -2879,9 +2907,10 @@ while true; do
         grep -qxF "$id" "$SEEN" 2>/dev/null && exit 0 || exit 1
       ) 200>"$SEEN.lock" && continue
 
-      # Loop cap: a peer summon after AGENT_TURN_CAP consecutive agent turns waits for
-      # a human. Left unseen so the next human post releases it; logged once.
-      if [ "${agent_turns:-0}" -gt "${AGENT_TURN_CAP:-$SALON_AGENT_TURN_CAP}" ]; then
+      # Loop cap: untagged peer follow-alongs after AGENT_TURN_CAP consecutive agent
+      # turns wait for a human. Explicit direct summons always run so builder ->
+      # review -> gatekeeper handoffs do not stall. Left unseen so a human releases it.
+      if [ "$directly" != "1" ] && [ "${agent_turns:-0}" -gt "${AGENT_TURN_CAP:-$SALON_AGENT_TURN_CAP}" ]; then
         case "$cap_waits" in *" $id "*) ;; *)
           echo "[$AGENT_NAME] turn cap ($agent_turns agent turns) - holding $id until a human posts in $root_id"
           cap_waits="$cap_waits$id " ;; esac
@@ -2947,7 +2976,8 @@ except Exception: pass' 2>/dev/null)"
       # Opt-in Jev triage: a printed verdict = high-confidence "ignore" -> mark
       # seen and skip. Empty output (flag off, no key, error, low confidence)
       # = fall through to normal behavior. Jev is an accelerant, never a dependency.
-      if [ "${AGENT_JEV_TRIAGE:-0}" = "1" ] && [ -f "$JEV_TRIAGE_SCRIPT" ]; then
+      # Never triage a direct summon: owner @mentions and p-tags must always run.
+      if [ "$directly" != "1" ] && [ "${AGENT_JEV_TRIAGE:-0}" = "1" ] && [ -f "$JEV_TRIAGE_SCRIPT" ]; then
         tv="$(python3 "$JEV_TRIAGE_SCRIPT" "$content" "$AGENT_NAME" "${AGENT_ROSTER_FILE:-}" 2>/dev/null)"
         if [ -n "$tv" ]; then
           echo "[$AGENT_NAME] jev triage ignored $msg_id: $tv"

@@ -45,9 +45,9 @@ def ask(content):
             "type": "choice",
             "instructions": "Does this agent reply describe finished work or work still in progress",
             "criteria": {
-                "done": "Task complete, result delivered, or a question fully answered; nothing owed",
+                "done": "Task complete, result delivered, or a question fully answered; nothing owed. Replies saying no output, not addressed to me, nothing actionable, already merged/handled, or no action needed are done, not blocked.",
                 "wip": "Work is mid-flight: running, building, will report back, more coming",
-                "blocked": "Waiting on something external or stuck; cannot continue without input",
+                "blocked": "Agent explicitly asks the human for a missing decision, credential, or input it cannot get itself",
             },
         },
     }
