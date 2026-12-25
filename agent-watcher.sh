@@ -60,11 +60,24 @@ resolve_ppq_key
 # ~18% of calls to miss cache and pay full price (see 2026-07-18 token-efficiency work).
 export PI_CACHE_RETENTION=long
 
+# Do not inherit agent identity or workflow policy from the parent shell or the
+# shared tmux server environment. A guardrail or cap exported by one agent's
+# launcher leaks into any config that omits that key. Each config must be
+# authoritative.
+unset AGENT_GUARDRAIL AGENT_GUARDRAIL_EXTRA AGENT_NAME AGENT_KEY_FILE AGENT_REPO \
+      AGENT_PERSONA_FILE AGENT_MODEL AGENT_HARNESS AGENT_ALIASES AGENT_HOME_CHANNELS \
+      AGENT_EXCLUDE_FILE AGENT_BASE_PROMPT_FILE AGENT_JEV_TRIAGE AGENT_TURN_CAP_RELAYS
+
 CONFIG="${1:-${AGENT_CONFIG:-}}"
 [ -z "$CONFIG" ] && { echo "usage: agent-watcher.sh <config.env>"; exit 2; }
 [ -f "$CONFIG" ] || { echo "config not found: $CONFIG"; exit 2; }
+# Export every config value so child processes (the RPC daemon, harness
+# adapters, gather scripts) see the same knobs the watcher shell sees. Without
+# this, unexported assignments like PI_MAX_TURNS are dead for live steering.
+set -a
 # shellcheck disable=SC1090
 . "$CONFIG"
+set +a
 
 # Load harness adapters
 HARNESS_ADAPTERS="${HARNESS_ADAPTERS:-$HOME/.buzz/agents/harness-adapters.sh}"
